@@ -119,15 +119,23 @@ type snapshotRange struct {
 	After []string `json:"after,omitempty"`
 }
 
-// lsn is spelled as Postgres spells it.
+// lsn is spelled as Postgres spells it, its upper and lower 32 bits in
+// hex: 16/B374D848.
 type lsn pglogrepl.LSN
 
-func (l lsn) MarshalText() ([]byte, error) { return []byte(pglogrepl.LSN(l).String()), nil }
+func (l lsn) MarshalText() ([]byte, error) {
+	return fmt.Appendf(nil, "%X/%X", uint32(l>>32), uint32(l&0xFFFFFFFF)), nil
+}
 
 func (l *lsn) UnmarshalText(b []byte) error {
-	v, err := pglogrepl.ParseLSN(string(b))
-	*l = lsn(v)
-	return err
+	hi, lo, ok := strings.Cut(string(b), "/")
+	h, herr := strconv.ParseUint(hi, 16, 32)
+	w, lerr := strconv.ParseUint(lo, 16, 32)
+	if !ok || herr != nil || lerr != nil {
+		return fmt.Errorf("postgres: %q isn't an LSN", b)
+	}
+	*l = lsn(h<<32 | w)
+	return nil
 }
 
 // slotName is the pipeline's replication slot: the config's, or openetl_ and

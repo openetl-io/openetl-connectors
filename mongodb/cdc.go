@@ -25,7 +25,7 @@ import (
 type cdcState struct {
 	// The cluster time the read started at: its snapshot's seq, and where
 	// its change stream starts while Token is nil.
-	Time bson.Timestamp `json:"time"`
+	Time stateTime `json:"time"`
 	// The change stream's resume token, after the last change read.
 	Token *value `json:"token,omitempty"`
 	// The place of that change among those of its cluster time, from 1.
@@ -37,6 +37,27 @@ type cdcState struct {
 type snapshotState struct {
 	// The last _id the snapshot read; nil before the first.
 	After *value `json:"after,omitempty"`
+}
+
+// stateTime is a cluster time as a state spells it, {"t":T,"i":I}: its
+// seconds and its increment, as Extended JSON names them, whatever the
+// driver names them.
+type stateTime bson.Timestamp
+
+type spelledTime struct {
+	T uint32 `json:"t"`
+	I uint32 `json:"i"`
+}
+
+func (t stateTime) MarshalJSON() ([]byte, error) { return json.Marshal(spelledTime{T: t.T, I: t.I}) }
+
+func (t *stateTime) UnmarshalJSON(b []byte) error {
+	var s spelledTime
+	if err := json.Unmarshal(b, &s); err != nil {
+		return err
+	}
+	*t = stateTime{T: s.T, I: s.I}
+	return nil
 }
 
 // How often a continuous read that reads no changes moves its resume point
@@ -98,8 +119,12 @@ func (r *cdcReader) read(ctx context.Context) error {
 		// A read again from the start to an until starts where it did.
 		if r.until != nil {
 			r.st.Time = r.until.Time
-		} else if r.st.Time, err = clusterTime(ctx, r.db.Client()); err != nil {
-			return err
+		} else {
+			t, err := clusterTime(ctx, r.db.Client())
+			if err != nil {
+				return err
+			}
+			r.st.Time = stateTime(t)
 		}
 		r.st.Snapshot = &snapshotState{}
 	}
@@ -124,12 +149,12 @@ func (r *cdcReader) read(ctx context.Context) error {
 // It reads every change up to the read's cluster time, which the change
 // stream then starts after.
 func (r *cdcReader) snapshot(ctx context.Context) (stopped bool, err error) {
-	q := seq{t: r.st.Time}
+	q := seq{t: bson.Timestamp(r.st.Time)}
 	var hi *value
 	if r.until != nil && r.until.Snapshot != nil {
 		hi = r.until.Snapshot.After
 	}
-	err = atLeast(ctx, r.coll, r.st.Time, func(ctx context.Context, coll *mongo.Collection) error {
+	err = atLeast(ctx, r.coll, bson.Timestamp(r.st.Time), func(ctx context.Context, coll *mongo.Collection) error {
 		for {
 			got, last, err := r.s.readChunk(ctx, coll, nil, nil, r.st.Snapshot.After, hi, func(doc bson.Raw) error {
 				return r.b.addFlushing(doc, source.OpInsert, q, r.out)
@@ -404,7 +429,7 @@ func (r *cdcReader) moveTo(pbrt *value, last bson.Timestamp, place uint32) {
 // position is the cluster time the state's token is at.
 func (r *cdcReader) position() (bson.Timestamp, bool) {
 	if r.st.Token == nil {
-		return r.st.Time, true
+		return bson.Timestamp(r.st.Time), true
 	}
 	return tokenTime(r.st.Token)
 }

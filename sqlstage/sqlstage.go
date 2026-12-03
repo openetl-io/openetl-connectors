@@ -46,8 +46,7 @@ type Stream struct {
 	Dedupe bool `json:"dedupe,omitempty"`
 	// One row per _openetl_id in the epoch.
 	DedupeEpoch bool `json:"dedupe_epoch,omitempty"`
-	// Staged rows, to count those the apply skips; 0 in descriptors from
-	// before it was counted.
+	// Staged rows, to count those the apply skips.
 	Rows uint64 `json:"rows,omitempty"`
 	// Empty for append.
 	Mode string `json:"mode,omitempty"`

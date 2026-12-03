@@ -139,8 +139,8 @@ type readState struct {
 	// Floor, with when, in Unix nanoseconds. A file at the floor's instant
 	// that wasn't there before is read, which a cursor alone would miss.
 	Read map[string]int64 `json:"read,omitempty"`
-	// Incremental: the versions of the files of Read whose store gives them.
-	// A state of before versions has none, and its files match by time.
+	// Incremental: the versions of the files of Read that the store gave
+	// one of. A file without one matches by time alone.
 	Versions map[string]string `json:"versions,omitempty"`
 	// Full refresh: the last file read, in key order.
 	Last string `json:"last,omitempty"`

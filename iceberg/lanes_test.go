@@ -119,9 +119,6 @@ func TestOverwriteKeepsEarlierFilesInManifests(t *testing.T) {
 	tbl := env.table("items")
 	for lane, s := range st {
 		d := describe(t, s)
-		if len(d.Earlier) != 0 {
-			t.Errorf("lane %d's descriptor lists %d earlier files", lane, len(d.Earlier))
-		}
 		files := 0
 		for _, ref := range d.Manifests {
 			files += ref.Files
@@ -359,71 +356,6 @@ func TestOverwriteReadOfADroppedTableStops(t *testing.T) {
 	if d := describe(t, precommit(t, next[0], e2)); d.Name != "other" {
 		t.Errorf("the descriptor describes %+v", d)
 	}
-}
-
-// oldDescriptor is a descriptor from before manifests: it lists the read's
-// earlier files.
-func (e *env) oldDescriptor(gen, epoch uint64, start int64, earlier, files []string, ended bool) destination.Staged {
-	e.t.Helper()
-	b, err := json.Marshal(map[string]any{
-		"generation": gen, "epoch": epoch, "namespace": []string{e.ns},
-		"streams": []map[string]any{{
-			"name": "items", "table": "items", "files": files, "mode": "overwrite", "read": start, "earlier": earlier, "ended": ended,
-		}},
-	})
-	if err != nil {
-		e.t.Fatal(err)
-	}
-	return b
-}
-
-// A recorded descriptor's list of earlier files still holds: the read
-// continues with them in a manifest, or an epoch it ended in is redone.
-func TestOverwriteDescriptorsFromBeforeManifests(t *testing.T) {
-	stage := func(env *env) (first, second []string, start time.Time) {
-		start = time.UnixMicro(1000)
-		w := env.open(1, destination.ScopeStream, overwrites("items")...)
-		recov(t, w, 1, destination.Epoch{}, nil)
-		startLanes(t, []destination.Writer{w}, "items", start)
-		e1, e2 := destination.Epoch{Generation: 1, N: 1}, destination.Epoch{Generation: 1, N: 2}
-		write(t, w, e1, "items", 1, 2)
-		first = describe(t, precommit(t, w, e1)).Files
-		write(t, w, e2, "items", 3)
-		second = describe(t, precommit(t, w, e2)).Files
-		return first, second, start
-	}
-	t.Run("continues", func(t *testing.T) {
-		env := newEnv(t)
-		first, second, start := stage(env)
-		old := env.oldDescriptor(1, 2, start.UnixMicro(), first, second, false)
-		ws, r := env.openLanes(2, 2, destination.Epoch{Generation: 1, N: 2}, []destination.Staged{old}, overwrites("items")...)
-		if r != destination.Applied {
-			t.Errorf("recover: %v", r)
-		}
-		startLanes(t, ws, "items", start)
-		e3 := destination.Epoch{Generation: 2, N: 3}
-		write(t, ws[1], e3, "items", 4)
-		if err := ws[1].(destination.ReadTracker).EndRead(t.Context(), e3, "items"); err != nil {
-			t.Fatal(err)
-		}
-		st := precommitAll(t, e3, ws)
-		d := describe(t, st[0])
-		if len(d.Earlier) != 0 || len(d.Manifests) != 1 || d.Manifests[0].Files != len(first)+len(second) {
-			t.Errorf("lane 0 keeps %s", st[0])
-		}
-		commitAll(t, ws[0], e3, st)
-		env.wantIDs("items", 1, 2, 3, 4)
-	})
-	t.Run("ended", func(t *testing.T) {
-		env := newEnv(t)
-		first, second, start := stage(env)
-		old := env.oldDescriptor(1, 2, start.UnixMicro(), first, second, true)
-		_, r := env.openLanes(2, 1, destination.Epoch{Generation: 1, N: 2}, []destination.Staged{old}, overwrites("items")...)
-		if r != destination.Redone {
-			t.Errorf("recover: %v", r)
-		}
-		env.wantIDs("items", 1, 2, 3)
-	})
 }
 
 // A lane that left a column's values out, since the table couldn't take their

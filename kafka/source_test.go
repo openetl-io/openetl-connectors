@@ -108,6 +108,13 @@ func lastIs(events []string, want string) bool {
 	return true
 }
 
+// counted is partition 0's state at offset o of the topic whose ID is tid,
+// with n partitions with splits.
+func counted(o int64, tid string, n int32) []byte {
+	b, _ := json.Marshal(splitState{Offset: o, TopicID: tid, Partitions: n})
+	return b
+}
+
 // A read given where a split, or the whole stream, completed before reads
 // up to there and completes there again, though the topic has moved on.
 func TestASourceCompletesWhereItIsAsked(t *testing.T) {
@@ -118,16 +125,16 @@ func TestASourceCompletesWhereItIsAsked(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	first := readEvents(t, s, source.ConfiguredStream{Name: topic, Splits: []source.Split{{ID: "p0", State: encodeOffset(5, "")}, {ID: "p1", State: encodeOffset(0, "")}}})
-	end := "complete " + string(encodeOffset(30, ""))
-	if !lastIs(first["p0"], end) || !lastIs(first["p1"], end) {
+	first := readEvents(t, s, source.ConfiguredStream{Name: topic, Splits: []source.Split{{ID: "p0", State: counted(5, "", 2)}, {ID: "p1", State: encodeOffset(0, "")}}})
+	end0, end := "complete "+string(counted(30, "", 2)), "complete "+string(encodeOffset(30, ""))
+	if !lastIs(first["p0"], end0) || !lastIs(first["p1"], end) {
 		t.Fatalf("the first read ended with %v and %v", first["p0"], first["p1"])
 	}
 	produceMore(t, addrs, topic, 0, 5)
 	produceMore(t, addrs, topic, 1, 5)
 
 	got := readEvents(t, s, source.ConfiguredStream{Name: topic, Splits: []source.Split{
-		{ID: "p0", State: encodeOffset(5, ""), CompleteAt: encodeOffset(30, "")},
+		{ID: "p0", State: counted(5, "", 2), CompleteAt: counted(30, "", 2)},
 		{ID: "p1", State: encodeOffset(0, ""), CompleteAt: encodeOffset(30, "")},
 	}})
 	if r := rowsIn(got["p0"]); !slices.Equal(r, rowsIn(at(0, 5, 30))) {
@@ -136,7 +143,7 @@ func TestASourceCompletesWhereItIsAsked(t *testing.T) {
 	if r := rowsIn(got["p1"]); !slices.Equal(r, rowsIn(at(1, 0, 30))) {
 		t.Errorf("split p1 read %v", r)
 	}
-	if !lastIs(got["p0"], end) || !lastIs(got["p1"], end) {
+	if !lastIs(got["p0"], end0) || !lastIs(got["p1"], end) {
 		t.Errorf("the splits ended with %v and %v", got["p0"], got["p1"])
 	}
 
@@ -156,7 +163,7 @@ func TestASourceCompletesWhereItIsAsked(t *testing.T) {
 	out := &splitEvents{events: map[string][]string{}}
 	done := make(chan error, 1)
 	go func() {
-		done <- s.Read(ctx, source.ReadRequest{Streams: []source.ConfiguredStream{{Name: topic, Splits: []source.Split{{ID: "p0", State: encodeOffset(28, ""), CompleteAt: encodeOffset(30, "")}}}}, Pipeline: "p", Lanes: 1, Continuous: true}, out)
+		done <- s.Read(ctx, source.ReadRequest{Streams: []source.ConfiguredStream{{Name: topic, Splits: []source.Split{{ID: "p0", State: counted(28, "", 2), CompleteAt: counted(30, "", 2)}}}}, Pipeline: "p", Lanes: 1, Continuous: true}, out)
 	}()
 	deadline := time.Now().Add(20 * time.Second)
 	for {
@@ -222,7 +229,7 @@ func TestASourceStopsWhereCleanupRemovedTheLastRecords(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	first := readEvents(t, s, source.ConfiguredStream{Name: topic, Splits: []source.Split{{ID: "p0", State: encodeOffset(0, "")}}})
+	first := readEvents(t, s, source.ConfiguredStream{Name: topic, Splits: []source.Split{{ID: "p0", State: counted(0, "", 1)}}})
 	want := rowsIn(at(0, 0, 5))
 	if r := rowsIn(first["p0"]); !slices.Equal(r, want) {
 		t.Fatalf("the first read read %v", r)
@@ -242,8 +249,8 @@ func TestASourceStopsWhereCleanupRemovedTheLastRecords(t *testing.T) {
 	}
 
 	for _, sp := range []source.Split{
-		{ID: "p0", State: encodeOffset(0, ""), CompleteAt: []byte(end)},
-		{ID: "p0", State: encodeOffset(0, ""), Until: []byte(end)},
+		{ID: "p0", State: counted(0, "", 1), CompleteAt: []byte(end)},
+		{ID: "p0", State: counted(0, "", 1), Until: []byte(end)},
 	} {
 		begun := time.Now()
 		got := readEvents(t, s, source.ConfiguredStream{Name: topic, Splits: []source.Split{sp}})
@@ -277,7 +284,7 @@ func TestASourceStopsWhereCleanupRemovedTheLastRecords(t *testing.T) {
 		}
 		return nil, errors.New("held"), true
 	})
-	got = readEvents(t, s, source.ConfiguredStream{Name: topic, Splits: []source.Split{{ID: "p0", State: encodeOffset(5, ""), CompleteAt: []byte(end)}}})
+	got = readEvents(t, s, source.ConfiguredStream{Name: topic, Splits: []source.Split{{ID: "p0", State: counted(5, "", 1), CompleteAt: []byte(end)}}})
 	if r := rowsIn(got["p0"]); len(r) > 0 || !lastIs(got["p0"], "complete "+end) {
 		t.Errorf("with the read's fetches held, a read from 5 to %s read %v, and ended with %v", end, r, got["p0"])
 	}
@@ -320,7 +327,7 @@ func TestASourceRefusesAPositionPastThePartitionsEnd(t *testing.T) {
 	}
 	for _, cs := range []source.ConfiguredStream{
 		{Name: topic, State: encodeState(map[int32]int64{0: 30}, "")},
-		{Name: topic, Splits: []source.Split{{ID: "p0", State: encodeOffset(30, "")}}},
+		{Name: topic, Splits: []source.Split{{ID: "p0", State: counted(30, "", 1)}}},
 	} {
 		for _, continuous := range []bool{false, true} {
 			out := &splitEvents{events: map[string][]string{}}
@@ -338,9 +345,8 @@ func TestASourceRefusesAPositionPastThePartitionsEnd(t *testing.T) {
 }
 
 // A read again that stops at a state, as OpenETL's redo of an epoch does,
-// ends with that state as it was given, with the topic's ID or, from
-// before 0.2.0, without one: OpenETL finds the position it asked for by
-// its bytes.
+// ends with that state as it was given: OpenETL finds the position it asked
+// for by its bytes.
 func TestARedoEndsWithTheStateItWasGiven(t *testing.T) {
 	addrs := fake(t)
 	topic := "events"
@@ -363,42 +369,53 @@ func TestARedoEndsWithTheStateItWasGiven(t *testing.T) {
 	if id == "" {
 		t.Fatal("a read's state has no topic ID")
 	}
-	counted := func(o int64, tid string, n int32) []byte {
-		b, err := json.Marshal(splitState{Offset: o, TopicID: tid, Partitions: n})
-		if err != nil {
-			t.Fatal(err)
+	from, stop := encodeState(map[int32]int64{0: 2}, id), encodeState(map[int32]int64{0: 8}, id)
+	for _, cs := range []source.ConfiguredStream{
+		{Name: topic, State: from, Until: stop},
+		{Name: topic, State: from, CompleteAt: stop},
+		{Name: topic, Splits: []source.Split{{ID: "p0", State: counted(2, id, 1), Until: counted(8, id, 1)}}},
+		{Name: topic, Splits: []source.Split{{ID: "p0", State: counted(2, id, 1), CompleteAt: counted(8, id, 1)}}},
+		// Partition 0's count of the partitions with splits, which a
+		// continuous read raises, is the stop's.
+		{Name: topic, Splits: []source.Split{{ID: "p0", State: counted(2, id, 1), Until: counted(8, id, 3)}}},
+		{Name: topic, Splits: []source.Split{{ID: "p0", State: counted(2, id, 1), CompleteAt: counted(8, id, 3)}}},
+	} {
+		split, want := source.WholeStream, stop
+		if cs.Splits != nil {
+			split, want = "p0", stopOf(cs.Splits[0].Until, cs.Splits[0].CompleteAt)
 		}
-		return b
+		if got := read(cs)[split]; string(got) != string(want) {
+			t.Errorf("a read to %s ended with %s", want, got)
+		}
 	}
-	for _, tid := range []string{"", id} {
-		from, stop := encodeState(map[int32]int64{0: 2}, tid), encodeState(map[int32]int64{0: 8}, tid)
-		fromP0, stopP0 := encodeOffset(2, tid), encodeOffset(8, tid)
-		for _, cs := range []source.ConfiguredStream{
-			{Name: topic, State: from, Until: stop},
-			{Name: topic, State: from, CompleteAt: stop},
-			{Name: topic, Splits: []source.Split{{ID: "p0", State: fromP0, Until: stopP0}}},
-			{Name: topic, Splits: []source.Split{{ID: "p0", State: fromP0, CompleteAt: stopP0}}},
-			// Partition 0's count of the partitions with splits, which a
-			// continuous read raises, is the stop's.
-			{Name: topic, Splits: []source.Split{{ID: "p0", State: counted(2, tid, 1), Until: counted(8, tid, 3)}}},
-			{Name: topic, Splits: []source.Split{{ID: "p0", State: counted(2, tid, 1), CompleteAt: counted(8, tid, 3)}}},
-			{Name: topic, Splits: []source.Split{{ID: "p0", State: counted(2, tid, 1), Until: stopP0}}},
-		} {
-			split, want := source.WholeStream, stop
-			if cs.Splits != nil {
-				split, want = "p0", stopOf(cs.Splits[0].Until, cs.Splits[0].CompleteAt)
-			}
-			if got := read(cs)[split]; string(got) != string(want) {
-				t.Errorf("a read to %s ended with %s", want, got)
-			}
+}
+
+// Partition 0's state, and where its read stops, count the partitions with
+// splits: one that doesn't fails the read.
+func TestAStateOfPartition0WithoutACountFails(t *testing.T) {
+	addrs := fake(t)
+	topic := "events"
+	produceRecords(t, addrs, topic, 1, 30, 10)
+	s, err := NewSource(fakeConfig(t, addrs, map[string]any{"topics": []string{topic}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sp := range []source.Split{
+		{ID: "p0", State: encodeOffset(2, "")},
+		{ID: "p0", State: counted(2, "", 1), Until: encodeOffset(8, "")},
+	} {
+		out := &splitEvents{events: map[string][]string{}}
+		err := s.Read(t.Context(), source.ReadRequest{Streams: []source.ConfiguredStream{{Name: topic, Splits: []source.Split{sp}}}, Pipeline: "p", Lanes: 1}, out)
+		if err == nil || !strings.Contains(err.Error(), "doesn't say how many of the topic's partitions have splits") || len(out.events) > 0 {
+			t.Errorf("a read of %+v: %v, emitting %v", sp, err, out.events)
 		}
 	}
 }
 
 // A topic deleted and created again is another topic, even once it has
 // grown past the read's offsets: a state that names the old topic's ID has
-// lost its position. A state without an ID, from before 0.2.0, reads on
-// and takes the topic's ID.
+// lost its position. A state without an ID, as brokers without topic IDs
+// give, reads on and takes the topic's ID.
 func TestASourceRefusesATopicCreatedAgain(t *testing.T) {
 	addrs := fake(t)
 	topic := "events"
@@ -436,7 +453,7 @@ func TestASourceRefusesATopicCreatedAgain(t *testing.T) {
 
 	for _, cs := range []source.ConfiguredStream{
 		{Name: topic, State: whole},
-		{Name: topic, Splits: []source.Split{{ID: "p0", State: encodeOffset(10, old)}}},
+		{Name: topic, Splits: []source.Split{{ID: "p0", State: counted(10, old, 1)}}},
 	} {
 		for _, continuous := range []bool{false, true} {
 			out, err := read(cs, continuous)
@@ -513,8 +530,8 @@ func TestAStopIsReachedOnlyWhenTheBrokerShowsIt(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, sp := range []source.Split{
-		{ID: "p0", State: encodeOffset(0, ""), Until: encodeOffset(30, "")},
-		{ID: "p0", State: encodeOffset(0, ""), CompleteAt: encodeOffset(30, "")},
+		{ID: "p0", State: counted(0, "", 1), Until: counted(30, "", 1)},
+		{ID: "p0", State: counted(0, "", 1), CompleteAt: counted(30, "", 1)},
 	} {
 		out := &splitEvents{events: map[string][]string{}}
 		err := s.Read(t.Context(), source.ReadRequest{Streams: []source.ConfiguredStream{{Name: topic, Splits: []source.Split{sp}}}, Pipeline: "p", Lanes: 1}, out)
@@ -532,8 +549,8 @@ func TestAStopIsReachedOnlyWhenTheBrokerShowsIt(t *testing.T) {
 
 	shortWaits(t, 100*time.Millisecond, 10*time.Second)
 	time.AfterFunc(time.Second, func() { held.Store(false) })
-	got := readEvents(t, s, source.ConfiguredStream{Name: topic, Splits: []source.Split{{ID: "p0", State: encodeOffset(0, ""), CompleteAt: encodeOffset(30, "")}}})
-	if r := rowsIn(got["p0"]); !slices.Equal(r, rowsIn(at(0, 0, 30))) || !lastIs(got["p0"], "complete "+string(encodeOffset(30, ""))) {
+	got := readEvents(t, s, source.ConfiguredStream{Name: topic, Splits: []source.Split{{ID: "p0", State: counted(0, "", 1), CompleteAt: counted(30, "", 1)}}})
+	if r := rowsIn(got["p0"]); !slices.Equal(r, rowsIn(at(0, 0, 30))) || !lastIs(got["p0"], "complete "+string(counted(30, "", 1))) {
 		t.Errorf("once the broker answered, the split read %v, and ended with %v", r, got["p0"])
 	}
 }
@@ -658,47 +675,10 @@ func TestAPartitionWithoutASplitJoinsOneRead(t *testing.T) {
 					t.Errorf("partition %d's rows: %v", p, got)
 				}
 			}
-			if n := partitionsOf(outs[0].states["p0"]); n != 4 {
+			if n, _ := partitionsOf(outs[0].states["p0"]); n != 4 {
 				t.Errorf("partition 0's split counts %d partitions, of 4", n)
 			}
 		})
-	}
-}
-
-// Partition 0's split, as 0.1.0 wrote it, holds no count of the partitions
-// with splits, so its read takes every partition it wasn't given, as
-// 0.1.0's did, and holds their count from then on.
-func TestAReadFromSplitsBefore020TakesThePartitionsItWasntGiven(t *testing.T) {
-	shortChecks(t, 100*time.Millisecond)
-	addrs := fake(t)
-	topic := "events"
-	produceRecords(t, addrs, topic, 2, 5, 5)
-	s, err := NewSource(fakeConfig(t, addrs, map[string]any{"topics": []string{topic}}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	old := []source.Split{{ID: "p0", State: []byte(`{"offset":0}`)}, {ID: "p1", State: []byte(`{"offset":0}`)}}
-	counted := func(outs []*splitEvents, n int32) func() bool {
-		return func() bool {
-			outs[0].mu.Lock()
-			defer outs[0].mu.Unlock()
-			return partitionsOf(outs[0].states["p0"]) == n
-		}
-	}
-	outs := follow(t, s, topic, [][]source.Split{old}, func(rows func(string) int) bool { return rows("p2") >= 4 }, func(outs []*splitEvents) {
-		waitFor(t, "a count of the partitions read", counted(outs, 2))
-		growTopic(t, addrs, topic, 1)
-	})
-	if !slices.Equal(outs[0].added, []string{"p2"}) {
-		t.Errorf("the read added %v", outs[0].added)
-	}
-	for p, n := range map[int32]int64{0: 5, 1: 5, 2: 4} {
-		if got := rowsOf(outs, p); !slices.Equal(got, rowsIn(at(p, 0, n))) {
-			t.Errorf("partition %d's rows: %v", p, got)
-		}
-	}
-	if !counted(outs, 3)() {
-		t.Errorf("partition 0's split ended at %s", outs[0].states["p0"])
 	}
 }
 
@@ -824,7 +804,7 @@ func TestAPartitionWhoseEndIsUnknownFailsTheRead(t *testing.T) {
 			}
 			for _, cs := range []source.ConfiguredStream{
 				{Name: topic},
-				{Name: topic, Splits: []source.Split{{ID: "p0", State: encodeOffset(0, "")}, {ID: "p1", State: encodeOffset(0, "")}}},
+				{Name: topic, Splits: []source.Split{{ID: "p0", State: counted(0, "", 2)}, {ID: "p1", State: encodeOffset(0, "")}}},
 			} {
 				out := &splitEvents{events: map[string][]string{}}
 				ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)

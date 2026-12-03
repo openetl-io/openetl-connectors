@@ -13,9 +13,8 @@ import (
 )
 
 // A state at a key, or in a key range, goes on only in the order of the
-// key whose columns it names, or, naming none, as a state from before they
-// were kept, of the table's primary key; one that hasn't reached a key, or
-// ended without one, goes on in any order.
+// key whose columns it names; one that hasn't reached a key, or ended
+// without one, goes on in any order.
 func TestSameOrder(t *testing.T) {
 	keyed := table{name: "t", cols: []sourceColumn{{name: "a"}, {name: "b"}}, key: []int{1}}
 	loose := table{name: "t", cols: keyed.cols}
@@ -27,7 +26,7 @@ func TestSameOrder(t *testing.T) {
 		lost bool
 	}{
 		{"its key", keyed, sourceState{After: []string{"1"}, Key: []string{"b"}}, false},
-		{"no key named", keyed, sourceState{After: []string{"1"}}, false},
+		{"no key named", keyed, sourceState{After: []string{"1"}}, true},
 		{"ended without a key", keyed, sourceState{Done: true}, false},
 		{"no key reached", loose, sourceState{Since: &lo}, false},
 		{"another key", keyed, sourceState{After: []string{"1"}, Key: []string{"a"}}, true},

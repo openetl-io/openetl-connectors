@@ -19,6 +19,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
 	"github.com/openetl-io/openetl-connectors/connectortest"
+	"github.com/openetl-io/openetl-connectors/docstore"
 	"github.com/openetl-io/openetl/sdk/go/destination"
 	protocolv1 "github.com/openetl-io/openetl/sdk/go/protocol/v1"
 )
@@ -252,7 +253,7 @@ func TestOverwriteIndexesAtApply(t *testing.T) {
 		t.Fatal(err)
 	}
 	read := readName("p", "s", time.Now())
-	if _, err := w.Apply(t.Context(), stagedStream{Name: "s", Mode: destination.Overwrite, Target: "s", Read: read, Ended: true}); err != nil {
+	if _, err := w.Apply(t.Context(), stagedStream{Name: "s", Mode: docstore.Mode(destination.Overwrite), Target: "s", Read: read, Ended: true}); err != nil {
 		t.Fatal(err)
 	}
 	specs, err := db.Collection(read).Indexes().ListSpecifications(t.Context())

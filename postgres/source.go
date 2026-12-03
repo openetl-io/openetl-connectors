@@ -651,10 +651,10 @@ func (s *Source) readIncremental(ctx context.Context, conn *pgx.Conn, t table, s
 	only, where := "", ""
 	if f := finite(t.cols[ci], cols[ci]); f != "" {
 		only, where = " AND "+f, " WHERE "+f
-		// A floor at NaN or infinity, as versions before 0.2.0 took, is
-		// above every value read now: the read starts from the beginning.
+		// A floor is a value the read took, never NaN or infinity, which
+		// are above every value it takes.
 		if st.Since != nil && (*st.Since == "NaN" || strings.EqualFold(*st.Since, "infinity")) {
-			st.Since = nil
+			return positionLost("postgres: %s's state has its floor at %s, above every value an incremental read takes; read the stream again from the start", t.name, *st.Since)
 		}
 	}
 	if st.Until == nil {

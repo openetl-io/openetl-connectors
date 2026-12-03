@@ -367,7 +367,7 @@ func TestRetention(t *testing.T) {
 	insert(t, db.Collection("c"), bson.D{{Key: "_id", Value: 1}})
 	s := newTestSource(t, db, "")
 	// Before the oplog's oldest entry.
-	old, _ := json.Marshal(cdcState{Time: bson.Timestamp{T: 1, I: 1}})
+	old, _ := json.Marshal(cdcState{Time: stateTime{T: 1, I: 1}})
 	rec := readAll(t, s, source.ConfiguredStream{Name: "c", SyncMode: source.CDC})
 	now, _ := rec.Last("c")
 	ps, err := s.Retention(t.Context(), "p", map[string][]byte{"c": now, "old": old, "bad": []byte("{")}, nil)

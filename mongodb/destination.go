@@ -159,6 +159,14 @@ func hash(parts ...string) string {
 	return hex.EncodeToString(h[:6])
 }
 
+// The names of the destination's own collections, which Recover and
+// StartReads find what earlier versions left by: a lane's staging of a
+// stream in an epoch, _openetl_stage_P_G_N_L_S, and an overwrite read's
+// collection, _openetl_read_R_T, with P the pipeline's hash, G, N and L the
+// epoch's generation and number and the lane in decimal, S the stream's
+// hash, R the hash of the pipeline and the stream, and T that of the read's
+// start in Unix microseconds.
+
 // stagingPrefix starts the names of the pipeline's staging collections.
 func stagingPrefix(pipeline string) string { return "_openetl_stage_" + hash(pipeline) + "_" }
 
@@ -166,10 +174,35 @@ func stagingName(pipeline, stream string, e destination.Epoch, lane int) string 
 	return fmt.Sprintf("%s%d_%d_%d_%s", stagingPrefix(pipeline), e.Generation, e.N, lane, hash(stream))
 }
 
+// stagingOf is the epoch and lane of a staging collection of the pipeline,
+// as stagingName names it; false for any other name.
+func stagingOf(pipeline, name string) (e destination.Epoch, lane int, ok bool) {
+	rest, ok := strings.CutPrefix(name, stagingPrefix(pipeline))
+	if !ok {
+		return e, 0, false
+	}
+	parts := strings.Split(rest, "_")
+	if len(parts) != 4 || len(parts[3]) != len(hash()) {
+		return e, 0, false
+	}
+	g, gerr := strconv.ParseUint(parts[0], 10, 64)
+	n, nerr := strconv.ParseUint(parts[1], 10, 64)
+	l, lerr := strconv.Atoi(parts[2])
+	if gerr != nil || nerr != nil || lerr != nil {
+		return e, 0, false
+	}
+	return destination.Epoch{Generation: g, N: n}, l, true
+}
+
+// readPrefix starts the names of the collections of the stream's reads.
+func readPrefix(pipeline, stream string) string {
+	return "_openetl_read_" + hash(pipeline, stream) + "_"
+}
+
 // readName is the collection an overwrite read's rows go into, until it
 // ends and takes the target's place.
 func readName(pipeline, stream string, start time.Time) string {
-	return "_openetl_read_" + hash(pipeline, stream) + "_" + hash(strconv.FormatInt(start.UnixMicro(), 10))
+	return readPrefix(pipeline, stream) + hash(strconv.FormatInt(start.UnixMicro(), 10))
 }
 
 func (w *writer) setTarget(stream, target string) {
@@ -203,7 +236,7 @@ func (w *writer) StartReads(ctx context.Context, starts map[string]time.Time) er
 		}
 	}
 	for stream, start := range starts {
-		prefix, current := "_openetl_read_"+hash(w.cfg.Pipeline, stream)+"_", readName(w.cfg.Pipeline, stream, start)
+		prefix, current := readPrefix(w.cfg.Pipeline, stream), readName(w.cfg.Pipeline, stream, start)
 		for _, n := range names {
 			if strings.HasPrefix(n, prefix) && n != current && !pending[n] {
 				if err := w.db.Collection(n).Drop(ctx); err != nil {
@@ -539,14 +572,16 @@ type staged struct {
 type stagedStream struct {
 	Name string `json:"name"`
 	// Its collection; empty where the lane had no rows of it.
-	Target string                `json:"target,omitempty"`
-	Mode   destination.WriteMode `json:"mode"`
-	Key    []string              `json:"key,omitempty"`
-	Dedupe destination.Dedupe    `json:"dedupe,omitempty"`
-	Hard   bool                  `json:"hard,omitempty"`
-	Rows   int64                 `json:"rows,omitempty"`
-	Read   string                `json:"read,omitempty"`
-	Ended  bool                  `json:"ended,omitempty"`
+	Target string `json:"target,omitempty"`
+	// The lane's staging collection; empty where it staged no rows.
+	Staging string          `json:"staging,omitempty"`
+	Mode    docstore.Mode   `json:"mode"`
+	Key     []string        `json:"key,omitempty"`
+	Dedupe  docstore.Dedupe `json:"dedupe,omitempty"`
+	Hard    bool            `json:"hard,omitempty"`
+	Rows    int64           `json:"rows,omitempty"`
+	Read    string          `json:"read,omitempty"`
+	Ended   bool            `json:"ended,omitempty"`
 	// Every lane's staging collections that have rows, once mergeLanes has
 	// merged them.
 	stages []string
@@ -557,12 +592,14 @@ func (s stagedStream) config() destination.Stream {
 	if !s.Hard {
 		d = destination.SoftDelete
 	}
-	return destination.Stream{Name: s.Name, Mode: s.Mode, PrimaryKey: s.Key, Dedupe: s.Dedupe, Deletes: d}
+	return destination.Stream{Name: s.Name, Mode: destination.WriteMode(s.Mode), PrimaryKey: s.Key, Dedupe: destination.Dedupe(s.Dedupe), Deletes: d}
 }
+
+func (s stagedStream) overwrite() bool { return destination.WriteMode(s.Mode) == destination.Overwrite }
 
 // into is where an epoch's rows go: an overwrite read's collection.
 func (s stagedStream) into() string {
-	if s.Mode == destination.Overwrite {
+	if s.overwrite() {
 		return s.Read
 	}
 	return s.Target
@@ -581,8 +618,11 @@ func (w *writer) PreCommit(_ context.Context, e destination.Epoch) (destination.
 	}) {
 		ls, cfg := lanes[name], w.streams[name]
 		ss := stagedStream{
-			Name: name, Target: ls.target, Mode: cfg.Mode, Key: cfg.PrimaryKey, Dedupe: cfg.Dedupe,
+			Name: name, Target: ls.target, Mode: docstore.Mode(cfg.Mode), Key: cfg.PrimaryKey, Dedupe: docstore.Dedupe(cfg.Dedupe),
 			Hard: cfg.Deletes == destination.HardDelete, Rows: ls.rows, Read: ls.read, Ended: ls.ended,
+		}
+		if ls.rows > 0 {
+			ss.Staging = ls.staging
 		}
 		st.Streams = append(st.Streams, ss)
 	}
@@ -616,8 +656,8 @@ func (w *writer) mergeLanes(e destination.Epoch, committables []destination.Stag
 			m.Read = cmpOr(m.Read, s.Read)
 			m.Ended = m.Ended || s.Ended
 			m.Rows += s.Rows
-			if s.Rows > 0 {
-				m.stages = append(m.stages, stagingName(w.cfg.Pipeline, s.Name, e, st.Lane))
+			if s.Staging != "" {
+				m.stages = append(m.stages, s.Staging)
 			}
 		}
 	}
@@ -771,7 +811,7 @@ func (w *writer) copyIndexes(ctx context.Context, target, read string) error {
 func (w *writer) Apply(ctx context.Context, s stagedStream) (collapsed uint64, err error) {
 	cfg := s.config()
 	coll := w.db.Collection(s.into())
-	if s.Mode == destination.Overwrite {
+	if s.overwrite() {
 		if err := w.ensureRead(ctx, s.Read, s.Target); err != nil {
 			return 0, err
 		}
@@ -1023,7 +1063,7 @@ func (w *writer) settleRecorded(ctx context.Context, e destination.Epoch, commit
 }
 
 func (w *writer) Mark(s stagedStream, e destination.Epoch) marker {
-	return docstore.Mark(e, s.Name, s.Mode == destination.Overwrite && s.Ended, s.Read, s.Target)
+	return docstore.Mark(e, s.Name, s.overwrite() && s.Ended, s.Read, s.Target)
 }
 
 func (w *writer) DropStaging(ctx context.Context, s stagedStream) error {
@@ -1061,8 +1101,7 @@ func (w *writer) dropStale(ctx context.Context, gen uint64) error {
 		return classify(fmt.Errorf("mongodb: list collections of %s: %w", w.db.Name(), err))
 	}
 	for _, n := range names {
-		g, _, _ := strings.Cut(strings.TrimPrefix(n, prefix), "_")
-		if v, err := strconv.ParseUint(g, 10, 64); err == nil && v < gen {
+		if e, _, ok := stagingOf(w.cfg.Pipeline, n); ok && e.Generation < gen {
 			if err := w.db.Collection(n).Drop(ctx); err != nil {
 				return classify(fmt.Errorf("mongodb: drop %s: %w", n, err))
 			}

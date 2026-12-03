@@ -306,8 +306,7 @@ type sourceState struct {
 	// The primary key's columns that After and the key range are of: see
 	// orderKey.
 	Key []string `json:"key,omitempty"`
-	// The collations of Key's columns, as orderCollations has them; nil in
-	// a state written before states had them.
+	// The collations of Key's columns, as orderCollations has them.
 	Collations []string `json:"collations,omitempty"`
 	// Set once a table read in one query has been read.
 	Done bool `json:"done,omitempty"`
@@ -359,7 +358,7 @@ func sameOrder(t table, st sourceState) error {
 	if key == nil || !slices.Equal(st.Key, key) {
 		return positionLost("mysql: %s was read in the order of columns %v, and is now read in the order of %v; read it again from the start", t.name, st.Key, key)
 	}
-	if now := orderCollations(t); st.Collations != nil && !slices.Equal(st.Collations, now) {
+	if now := orderCollations(t); !slices.Equal(st.Collations, now) {
 		return positionLost("mysql: %s was read in the order of columns %v in collations %q, which are now %q; read it again from the start", t.name, key, st.Collations, now)
 	}
 	return nil

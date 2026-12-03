@@ -181,13 +181,12 @@ func (s *Source) declared(ctx context.Context, topic string) (*arrow.Schema, err
 
 // state is the resume point of a stream read whole: each partition's next
 // offset, and the topic's ID, which a topic created again doesn't have.
-// Brokers without topic IDs, and states from before 0.2.0, have none.
+// Brokers without topic IDs give none.
 type state struct {
 	Offsets map[string]int64 `json:"offsets"`
 	TopicID string           `json:"topicId,omitempty"`
 	// Where the read began, if it began with no state at the latest
-	// offsets, which no state says otherwise. States from before 0.2.0, and
-	// a later read's, have none.
+	// offsets, which no state says otherwise. A later read's have none.
 	From map[string]int64 `json:"from,omitempty"`
 }
 
@@ -197,18 +196,21 @@ type splitState struct {
 	Offset  int64  `json:"offset"`
 	TopicID string `json:"topicId,omitempty"`
 	// Partition 0's: how many of the topic's partitions, numbered from 0,
-	// have splits. 0: unknown, as in states from before 0.2.0.
+	// have splits, at least 1. Other partitions' have none.
 	Partitions int32 `json:"partitions,omitempty"`
 }
 
-// partitionsOf is the count of partitions with splits that a split's
-// state holds; 0 if none.
-func partitionsOf(state []byte) int32 {
+// partitionsOf is the count of partitions with splits that partition 0's
+// state, or where its read stops, holds.
+func partitionsOf(state []byte) (int32, error) {
 	var st splitState
-	if json.Unmarshal(state, &st) != nil {
-		return 0
+	if err := json.Unmarshal(state, &st); err != nil {
+		return 0, fmt.Errorf("kafka: state of split %s: %w", splitID(0), err)
 	}
-	return st.Partitions
+	if st.Partitions < 1 {
+		return 0, fmt.Errorf("kafka: state %s of split %s doesn't say how many of the topic's partitions have splits", state, splitID(0))
+	}
+	return st.Partitions, nil
 }
 
 // partitionCount is how many partitions a topic whose partitions are ps
@@ -356,9 +358,6 @@ type topicRead struct {
 	name string
 	// The topic's ID: the state's, then the brokers', if they have IDs.
 	id string
-	// A read again to a state from before 0.2.0, which has no ID: its
-	// states keep none, so they are the first read's.
-	bare bool
 	// Where it's read whole, its emitter; else its partitions' splits. Only
 	// splits' partitions are read.
 	whole  source.SplitEmitter
@@ -591,7 +590,6 @@ func (r *topicRead) readWhole(st source.ConfiguredStream, out source.Emitter, co
 	if r.until, r.from, err = parseWhole(stop); err != nil {
 		return err
 	}
-	r.bare = topicIDOf(stop) == ""
 	if len(st.State) == 0 {
 		// The stop's records are of the topic its read had.
 		r.id = topicIDOf(stop)
@@ -616,11 +614,21 @@ func (r *topicRead) readSplits(st source.ConfiguredStream, out source.Emitter, c
 			return err
 		}
 		r.splits[p] = out.Split(st.Name, sp.ID)
-		if p == 0 {
-			r.count = partitionsOf(sp.State)
-		}
 		stop := stopOf(sp.Until, sp.CompleteAt)
-		if stop == nil || continuous {
+		if continuous {
+			stop = nil
+		}
+		if p == 0 {
+			// A read that stops counts as the read that reached the stop did.
+			counted := sp.State
+			if stop != nil {
+				counted = stop
+			}
+			if r.count, err = partitionsOf(counted); err != nil {
+				return err
+			}
+		}
+		if stop == nil {
 			continue
 		}
 		var u splitState
@@ -631,11 +639,6 @@ func (r *topicRead) readSplits(st source.ConfiguredStream, out source.Emitter, c
 			r.until = map[int32]int64{}
 		}
 		r.until[p] = u.Offset
-		r.bare = r.bare || u.TopicID == ""
-		if p == 0 {
-			// As the read that reached the stop had it.
-			r.count = u.Partitions
-		}
 	}
 	return nil
 }
@@ -894,9 +897,7 @@ func (s *Source) position(ctx context.Context, adm *kadm.Client, reads map[strin
 			if r.id != "" && r.id != id.String() {
 				return positionLost(fmt.Errorf("kafka: %s has ID %s, and the read was of %s: the topic was deleted and created again; the stream needs a re-sync", t, id, r.id))
 			}
-			if !r.bare {
-				r.id = id.String()
-			}
+			r.id = id.String()
 		}
 		fresh := r.splits == nil && len(r.next) == 0
 		r.partitions = tds[t].Partitions.Numbers()
@@ -969,10 +970,9 @@ func (s *Source) Splits(ctx context.Context, stream source.ConfiguredStream, end
 // has, from their start: those added to a topic read whole since the read
 // began, and for a topic read in splits, which several reads may share,
 // those from the count partition 0's split holds on, by the read of that
-// split alone. Without a count, from before 0.2.0, that read takes every
-// partition it wasn't given. A topic read in splits gains them at a resume
-// point of partition 0's split, whose count then has them; none of its
-// splits complete in a continuous read, which is the only one that looks.
+// split alone. A topic read in splits gains them at a resume point of
+// partition 0's split, whose count then has them; none of its splits
+// complete in a continuous read, which is the only one that looks.
 func (s *Source) newPartitions(ctx context.Context, adm *kadm.Client, consumer *kgo.Client, out source.Emitter, reads map[string]*topicRead, topics []string) error {
 	tds, err := adm.ListTopics(ctx, topics...)
 	if err != nil {
@@ -996,8 +996,8 @@ func (s *Source) newPartitions(ctx context.Context, adm *kadm.Client, consumer *
 			return nil
 		}
 	}
-	for t, ps := range listed {
-		if err := reads[t].take(consumer, out, fresh[t], starts, partitionCount(ps)); err != nil {
+	for t := range listed {
+		if err := reads[t].take(consumer, out, fresh[t], starts); err != nil {
 			return err
 		}
 	}
@@ -1018,18 +1018,16 @@ func (r *topicRead) unread(listed []int32) []int32 {
 
 // take starts reading partitions ps from their starts, and for a topic read
 // in splits adds their splits, with the count of partitions with splits
-// raised to the first partition it couldn't take, or with no count before,
-// once it has taken all of the topic's n.
-func (r *topicRead) take(consumer *kgo.Client, out source.Emitter, ps []int32, starts kadm.ListedOffsets, n int32) error {
+// raised to the first partition it couldn't take.
+func (r *topicRead) take(consumer *kgo.Client, out source.Emitter, ps []int32, starts kadm.ListedOffsets) error {
 	add := map[int32]kgo.Offset{}
 	var added []source.Split
-	count, all := r.count, true
+	count := r.count
 	for _, p := range ps {
 		start, ok := starts.Lookup(r.name, p)
 		if !ok || start.Err != nil {
 			slog.Warn("kafka: looking for new partitions failed", "topic", r.name, "partition", p, "err", start.Err)
-			all = false
-			if r.splits != nil && r.count > 0 {
+			if r.splits != nil {
 				break
 			}
 			continue
@@ -1043,13 +1041,8 @@ func (r *topicRead) take(consumer *kgo.Client, out source.Emitter, ps []int32, s
 		if r.splits != nil {
 			r.splits[p] = out.Split(r.name, splitID(p))
 			added = append(added, source.Split{ID: splitID(p), State: encodeOffset(start.Offset, r.id)})
-			if r.count > 0 {
-				count = p + 1
-			}
+			count = p + 1
 		}
-	}
-	if r.splits != nil && r.count == 0 && all {
-		count = n
 	}
 	if len(add) > 0 {
 		consumer.AddConsumePartitions(map[string]map[int32]kgo.Offset{r.name: add})

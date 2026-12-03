@@ -214,8 +214,15 @@ func digest(n int, parts ...string) string {
 	return hex.EncodeToString(h[:])[:n]
 }
 
-// stageName names a staging table of a pipeline's generation gen, which
-// dropStale reads back from it.
+// The names of the destination's own tables, which DropStale and
+// dropAbandonedReads find what earlier versions left by: a staging table,
+// _openetl_stage_P_G_D, or _openetl_stage_P_G_D_K for the Kth of an
+// epoch's tables of a stream on a lane, each wider than the one before;
+// and an overwrite read's table, _openetl_read_P_S_T. P is the pipeline's
+// digest, G the generation in decimal, D the digest of what the table
+// stages, S the stream's digest and T the read start's.
+
+// stageName names a staging table of a pipeline's generation gen.
 func stageName(pipeline string, gen uint64, parts ...string) string {
 	return stagePrefix + digest(16, pipeline) + "_" + strconv.FormatUint(gen, 10) + "_" + digest(24, append([]string{pipeline}, parts...)...)
 }
@@ -224,10 +231,37 @@ func stagingName(pipeline, stream string, e destination.Epoch, lane int) string 
 	return stageName(pipeline, e.Generation, stream, strconv.FormatUint(e.N, 10), strconv.Itoa(lane))
 }
 
-// readName names an overwrite read's table by its pipeline and stream, which
-// dropAbandonedReads reads back from it.
+// stagedGeneration is the generation of the pipeline's staging table name,
+// as stageName names it, a wider one's too; false for any other name.
+func stagedGeneration(pipeline, name string) (uint64, bool) {
+	rest, ok := strings.CutPrefix(name, stagePrefix+digest(16, pipeline)+"_")
+	parts := strings.Split(rest, "_")
+	if !ok || len(parts) < 2 || len(parts) > 3 || len(parts[1]) != 24 {
+		return 0, false
+	}
+	if len(parts) == 3 {
+		if k, err := strconv.Atoi(parts[2]); err != nil || k < 2 {
+			return 0, false
+		}
+	}
+	g, err := strconv.ParseUint(parts[0], 10, 64)
+	return g, err == nil
+}
+
+// readName names an overwrite read's table by its pipeline and stream.
 func readName(pipeline, stream string, start time.Time) string {
 	return readPrefix + digest(16, pipeline) + "_" + digest(16, stream) + "_" + digest(16, strconv.FormatInt(start.UnixMicro(), 10))
+}
+
+// readStream is the stream's digest of the pipeline's read table name, as
+// readName names it; false for any other name.
+func readStream(pipeline, name string) (string, bool) {
+	rest, ok := strings.CutPrefix(name, readPrefix+digest(16, pipeline)+"_")
+	parts := strings.Split(rest, "_")
+	if !ok || len(parts) != 2 || len(parts[0]) != 16 || len(parts[1]) != 16 {
+		return "", false
+	}
+	return parts[0], true
 }
 
 func indexName(schema, table string) string    { return "_openetl_id_" + digest(24, schema, table) }
@@ -1291,14 +1325,12 @@ func (w *writer) ownTables(ctx context.Context, prefix string) ([]string, error)
 // it can be applied once HEAD's epoch is recovered: the fence stops their
 // commits. Best effort, like dropStaging.
 func (w *writer) DropStale(ctx context.Context, gen uint64) {
-	prefix := stagePrefix + digest(16, w.cfg.Pipeline) + "_"
-	tables, err := w.ownTables(ctx, prefix)
+	tables, err := w.ownTables(ctx, stagePrefix+digest(16, w.cfg.Pipeline)+"_")
 	if err != nil {
 		return
 	}
 	for _, t := range tables {
-		g, _, _ := strings.Cut(strings.TrimPrefix(t, prefix), "_")
-		if n, err := strconv.ParseUint(g, 10, 64); err == nil && n < gen {
+		if g, ok := stagedGeneration(w.cfg.Pipeline, t); ok && g < gen {
 			w.dropOwn(ctx, t)
 		}
 	}
@@ -1308,14 +1340,12 @@ func (w *writer) DropStale(ctx context.Context, gen uint64) {
 // abandoned, given the digest of their stream's name. Callers hold the
 // fence, so a zombie can't drop a read that continues.
 func (w *writer) dropAbandonedReads(ctx context.Context, drop func(stream, table string) bool) error {
-	prefix := readPrefix + digest(16, w.cfg.Pipeline) + "_"
-	tables, err := w.ownTables(ctx, prefix)
+	tables, err := w.ownTables(ctx, readPrefix+digest(16, w.cfg.Pipeline)+"_")
 	if err != nil {
 		return classify(fmt.Errorf("oracle: find abandoned reads: %w", err))
 	}
 	for _, t := range tables {
-		stream, _, _ := strings.Cut(strings.TrimPrefix(t, prefix), "_")
-		if drop(stream, t) {
+		if stream, ok := readStream(w.cfg.Pipeline, t); ok && drop(stream, t) {
 			if err := w.ddl(ctx, "DROP TABLE "+w.own(t)+" PURGE", 942); err != nil {
 				return fmt.Errorf("oracle: drop an abandoned read: %w", err)
 			}
