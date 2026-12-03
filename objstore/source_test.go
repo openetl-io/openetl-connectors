@@ -496,8 +496,8 @@ func testIncrementalBoundary(t *testing.T, cfg map[string]any) {
 }
 
 // A file's version, where the store gives one, tells an overwrite in the
-// same second; a state of before versions matches by time alone, and one
-// without them is as it was.
+// same second; a file read without one matches by time alone, and a state
+// without versions has no key for them.
 func TestStateVersions(t *testing.T) {
 	at := time.Unix(1000, 0)
 	var st readState
@@ -513,12 +513,12 @@ func TestStateVersions(t *testing.T) {
 		next.done(object{Key: last, Modified: at.Add(2 * maxRead), Version: "v2"}, true) {
 		t.Errorf("an overwrite in the same second: %d versions of %d files", len(next.Versions), len(next.Read))
 	}
-	var old readState
-	if err := json.Unmarshal([]byte(`{"read":{"a":1000000000000}}`), &old); err != nil {
+	var unversioned readState
+	if err := json.Unmarshal([]byte(`{"read":{"a":1000000000000}}`), &unversioned); err != nil {
 		t.Fatal(err)
 	}
-	if !old.done(object{Key: "a", Modified: at, Version: "v2"}, true) {
-		t.Error("a state of before versions reads its files again")
+	if !unversioned.done(object{Key: "a", Modified: at, Version: "v2"}, true) {
+		t.Error("a file read without a version is read again")
 	}
 	var plain readState
 	plain.finish(object{Key: "a", Modified: at}, true)

@@ -243,7 +243,7 @@ func TestCursorColumn(t *testing.T) {
 
 // TestSameOrder: a state with a position or a key range holds only in the
 // order it was made in, a range not started yet included, and in its key's
-// collations, unless it was written before states had them.
+// collations.
 func TestSameOrder(t *testing.T) {
 	lo := "50"
 	cols := []sourceColumn{{name: "a", kind: kInt32}, {name: "b", kind: kInt32}}
@@ -257,15 +257,15 @@ func TestSameOrder(t *testing.T) {
 		{byA, sourceState{}, false},
 		{byA, sourceState{Done: true}, false},
 		{loose, sourceState{Done: true}, false},
-		{byA, sourceState{keyRange: keyRange{Lo: &lo}, Key: []string{"a"}}, false},
-		{byA, sourceState{After: []string{"1"}, Key: []string{"a"}}, false},
+		{byA, sourceState{keyRange: keyRange{Lo: &lo}, Key: []string{"a"}, Collations: []string{""}}, false},
+		{byA, sourceState{After: []string{"1"}, Key: []string{"a"}, Collations: []string{""}}, false},
 		{byB, sourceState{keyRange: keyRange{Hi: &lo}, Key: []string{"a"}}, true},
 		{byB, sourceState{After: []string{"1"}, Key: []string{"a"}}, true},
 		{loose, sourceState{After: []string{"1"}, Key: []string{"a"}}, true},
 		{loose, sourceState{After: []string{"1"}}, true},
 		{byA, sourceState{After: []string{"1"}, Key: []string{"a"}, Collations: []string{""}}, false},
 		{byText, sourceState{After: []string{"x"}, Key: []string{"a"}, Collations: []string{"utf8mb4_bin"}}, false},
-		{byText, sourceState{After: []string{"x"}, Key: []string{"a"}}, false},
+		{byText, sourceState{After: []string{"x"}, Key: []string{"a"}}, true},
 		{byText, sourceState{After: []string{"x"}, Key: []string{"a"}, Collations: []string{"utf8mb4_general_ci"}}, true},
 		{byText, sourceState{Done: true, Collations: []string{"utf8mb4_general_ci"}}, false},
 	} {
@@ -281,7 +281,7 @@ func TestSameOrder(t *testing.T) {
 // before it compares a row with it.
 func TestReadUntilOfAnotherWidthIsLost(t *testing.T) {
 	cols := []sourceColumn{{name: "id", kind: kInt32}, {name: "at", kind: kInt32}}
-	tb, key := table{name: "t", cols: cols, key: []int{0}}, []string{"id"}
+	tb, key, coll := table{name: "t", cols: cols, key: []int{0}}, []string{"id"}, []string{""}
 	byAt := source.ConfiguredStream{Name: "t", SyncMode: source.Incremental, Cursor: "at"}
 	whole := source.ConfiguredStream{Name: "t", SyncMode: source.FullRefresh}
 	for _, c := range []struct {
@@ -289,10 +289,10 @@ func TestReadUntilOfAnotherWidthIsLost(t *testing.T) {
 		st, until sourceState
 	}{
 		// Positions in the key alone, read by a cursor outside it.
-		{byAt, sourceState{After: []string{"3"}, Key: key}, sourceState{After: []string{"7"}, Key: key}},
-		{byAt, sourceState{}, sourceState{After: []string{"7"}, Key: key}},
+		{byAt, sourceState{After: []string{"3"}, Key: key, Collations: coll}, sourceState{After: []string{"7"}, Key: key, Collations: coll}},
+		{byAt, sourceState{}, sourceState{After: []string{"7"}, Key: key, Collations: coll}},
 		// Positions in a cursor and the key, read in full.
-		{whole, sourceState{After: []string{"1", "3"}, Key: key}, sourceState{After: []string{"2", "7"}, Key: key}},
+		{whole, sourceState{After: []string{"1", "3"}, Key: key, Collations: coll}, sourceState{After: []string{"2", "7"}, Key: key, Collations: coll}},
 	} {
 		until, err := json.Marshal(c.until)
 		if err != nil {

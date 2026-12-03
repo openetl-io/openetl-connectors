@@ -179,11 +179,10 @@ type stagedStream struct {
 	// Empty for append.
 	Mode string `json:"mode,omitempty"`
 	// Overwrite: the read's start in microseconds, its earlier epochs' files
-	// in manifests, or in descriptors from before those, listed, and whether
-	// it ended in this epoch, which replaces the table's files with the read's.
+	// in manifests, and whether it ended in this epoch, which replaces the
+	// table's files with the read's.
 	Read      int64         `json:"read,omitempty"`
 	Manifests []manifestRef `json:"manifests,omitempty"`
-	Earlier   []string      `json:"earlier,omitempty"`
 	Ended     bool          `json:"ended,omitempty"`
 	// Merge: the key's columns, and whether a delete removes the row. The
 	// files are read back at Commit, and no snapshot holds them.
@@ -212,16 +211,7 @@ func (s stagedStream) applies() ([]string, bool) {
 	if !s.Ended {
 		return nil, false
 	}
-	return append(slices.Clone(s.Earlier), s.Files...), true
-}
-
-// adds is the files committing the stream adds to its table as they are, but
-// for those in its manifests.
-func (s stagedStream) adds() []string {
-	if s.Mode == modeOverwrite {
-		return append(slices.Clone(s.Earlier), s.Files...)
-	}
-	return s.Files
+	return s.Files, true
 }
 
 const (
@@ -947,7 +937,6 @@ func (w *writer) mergeLanes(committables []destination.Staged) (staged, error) {
 			m.Files = append(m.Files, s.Files...)
 			m.Patches = append(m.Patches, s.Patches...)
 			m.Manifests = append(m.Manifests, s.Manifests...)
-			m.Earlier = append(m.Earlier, s.Earlier...)
 			if len(m.Key) == 0 {
 				m.Key = s.Key
 			}
@@ -1152,7 +1141,7 @@ func (w *writer) prepareStream(ctx context.Context, desc staged, s stagedStream,
 	if done, err := applied(tbl, w.cfg.Pipeline, desc); err != nil || done {
 		return nil, err
 	}
-	paths := s.adds()
+	paths := slices.Clone(s.Files)
 	if len(s.Manifests) > 0 {
 		earlier, err := manifestFiles(ctx, tbl, w.readDir(tbl, s.Name, s.Read), s.Manifests)
 		if err != nil {
@@ -1487,9 +1476,9 @@ func (w *writer) Recover(ctx context.Context, gen uint64, e destination.Epoch, c
 		if ended {
 			continue
 		}
-		files := st.Earlier
+		var files []string
 		if r != destination.Lost {
-			files = append(slices.Clone(files), st.Files...)
+			files = slices.Clone(st.Files)
 		}
 		w.reads[st.Name] = &read{start: st.Read, table: st.Table, manifests: st.Manifests, files: files, restored: true}
 	}

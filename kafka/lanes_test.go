@@ -562,7 +562,7 @@ func TestASourceReadEndsWhereItIsAsked(t *testing.T) {
 	}
 
 	got := read(source.ConfiguredStream{Name: topic, Splits: []source.Split{
-		{ID: "p0", State: encodeOffset(5, ""), Until: encodeOffset(17, "")},
+		{ID: "p0", State: counted(5, "", 2), Until: counted(17, "", 2)},
 		{ID: "p1", State: encodeOffset(0, ""), Until: encodeOffset(10, "")},
 	}})
 	var rows0, rows1 []string
@@ -579,9 +579,9 @@ func TestASourceReadEndsWhereItIsAsked(t *testing.T) {
 	if !slices.Equal(rows0, at(0, 5, 17)) || !slices.Equal(rows1, at(1, 0, 10)) {
 		t.Errorf("splits read %v and %v", rows0, rows1)
 	}
-	for id, end := range map[string]int64{"p0": 17, "p1": 10} {
+	for id, end := range map[string][]byte{"p0": counted(17, "", 2), "p1": encodeOffset(10, "")} {
 		ev := collapse(got[id])
-		if n := len(ev); n < 2 || ev[n-2] != "resume "+string(encodeOffset(end, "")) || ev[n-1] != "complete "+string(encodeOffset(end, "")) {
+		if n := len(ev); n < 2 || ev[n-2] != "resume "+string(end) || ev[n-1] != "complete "+string(end) {
 			t.Errorf("split %s ended with %v", id, ev)
 		}
 	}
@@ -607,20 +607,20 @@ func TestASourceReadEndsWhereItIsAsked(t *testing.T) {
 
 	// Without an end, the read goes to the topic's, and completes where it
 	// ended. Its completion's state, given as an end, ends a read there too.
-	got = read(source.ConfiguredStream{Name: topic, Splits: []source.Split{{ID: "p0", State: encodeOffset(5, "")}}})
+	got = read(source.ConfiguredStream{Name: topic, Splits: []source.Split{{ID: "p0", State: counted(5, "", 2)}}})
 	ev = got["p0"]
-	if ev[len(ev)-1] != "complete "+string(encodeOffset(30, "")) {
+	if ev[len(ev)-1] != "complete "+string(counted(30, "", 2)) {
 		t.Errorf("a split without an end ended with %v", ev)
 	}
 	produceMore(t, addrs, topic, 0, 5)
-	got = read(source.ConfiguredStream{Name: topic, Splits: []source.Split{{ID: "p0", State: encodeOffset(5, ""), Until: encodeOffset(30, "")}}})
+	got = read(source.ConfiguredStream{Name: topic, Splits: []source.Split{{ID: "p0", State: counted(5, "", 2), Until: counted(30, "", 2)}}})
 	rows0 = nil
 	for _, e := range got["p0"] {
 		if e[0] == 'p' {
 			rows0 = append(rows0, e)
 		}
 	}
-	if ev := collapse(got["p0"]); !slices.Equal(rows0, at(0, 5, 30)) || ev[len(ev)-1] != "complete "+string(encodeOffset(30, "")) {
+	if ev := collapse(got["p0"]); !slices.Equal(rows0, at(0, 5, 30)) || ev[len(ev)-1] != "complete "+string(counted(30, "", 2)) {
 		t.Errorf("a split read to its completion's state read %v, and ended with %v", rows0, ev)
 	}
 }

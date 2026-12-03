@@ -325,15 +325,15 @@ func TestSplitStopsAtItsEnd(t *testing.T) {
 	}
 }
 
-// A redo of an epoch that 0.1.0 read, whose states have no "checked", ends
-// with exactly the state 0.1.0 sent, the read and each split caught up.
-func TestRedoesAnEpochOf010(t *testing.T) {
+// A redo of an epoch whose read caught up ends with exactly the state that
+// read sent, the read and each split caught up.
+func TestRedoesAnEpochThatCaughtUp(t *testing.T) {
 	old := time.Now().Add(-time.Hour)
 	f := &fakeStream{perCall: 3, shards: []*fakeShard{{id: "shardId-0"}}}
 	f.put(f.shards[0], 10, old)
 	s := newReadSource(t, f)
 	since := old.Add(time.Minute).UTC().Format(time.RFC3339Nano)
-	shard := []byte(`{"after":"109","since":"` + since + `"}`)
+	shard := []byte(`{"after":"109","since":"` + since + `","checked":true}`)
 	whole := []byte(`{"shards":{"shardId-0":` + string(shard) + `}}`)
 	for _, c := range []struct {
 		cs   source.ConfiguredStream

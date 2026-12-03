@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"maps"
+	"math"
 	"math/rand/v2"
 	"slices"
 	"strconv"
@@ -152,7 +153,9 @@ const (
 	// The table of a namespace's, or a prefix's, staging and fences.
 	controlTable = "_openetl_state"
 	// Staged rows are spread over this many partitions per lane, by their
-	// key, so that a key's versions are in one and apply in order.
+	// key, so that a key's versions are in one and apply in order. A
+	// committable, and the marker of a swap, record the count they were
+	// staged with.
 	buckets = 16
 )
 
@@ -177,8 +180,9 @@ type writer struct {
 type laneStream struct {
 	target, read string
 	rows         int64
-	buckets      map[int]bool
-	ended        bool
+	// The partitions the lane staged rows in, by bucket.
+	parts map[int]string
+	ended bool
 }
 
 func hash(parts ...string) string {
@@ -186,21 +190,73 @@ func hash(parts ...string) string {
 	return hex.EncodeToString(h[:6])
 }
 
-// The control table's partitions: an epoch's staged rows of a stream, by
-// lane and bucket; an overwrite read's rows, by bucket; a pipeline's fence.
+// The control table's partitions, which Recover, StartReads and Teardown
+// find what earlier versions left by: an epoch's staged rows of a stream,
+// by lane and bucket, stage#P#G#N#L#S#B; an overwrite read's rows, by
+// bucket, read#P#S#T#B; and a pipeline's fence, fence#PIPELINE. P and S are
+// the pipeline's and the stream's hashes; G, N, L and B the epoch's
+// generation and number, the lane and the bucket, and T the read's start
+// in Unix microseconds, in decimal.
 func stagePrefix(pipeline string) string { return "stage#" + hash(pipeline) + "#" }
 
 func stagePart(pipeline, stream string, e destination.Epoch, lane, bucket int) string {
 	return fmt.Sprintf("%s%d#%d#%d#%s#%d", stagePrefix(pipeline), e.Generation, e.N, lane, hash(stream), bucket)
 }
 
+// stagedOf is the epoch, lane and bucket of a partition of the pipeline's
+// staged rows, as stagePart names it; false for any other partition.
+func stagedOf(pipeline, p string) (e destination.Epoch, lane, bucket int, ok bool) {
+	rest, ok := strings.CutPrefix(p, stagePrefix(pipeline))
+	if !ok {
+		return e, 0, 0, false
+	}
+	parts := strings.Split(rest, "#")
+	if len(parts) != 5 || len(parts[3]) != len(hash()) {
+		return e, 0, 0, false
+	}
+	g, gerr := strconv.ParseUint(parts[0], 10, 64)
+	n, nerr := strconv.ParseUint(parts[1], 10, 64)
+	l, lerr := strconv.Atoi(parts[2])
+	b, berr := strconv.Atoi(parts[4])
+	if gerr != nil || nerr != nil || lerr != nil || berr != nil {
+		return e, 0, 0, false
+	}
+	return destination.Epoch{Generation: g, N: n}, l, b, true
+}
+
 func readPrefix(pipeline string) string { return "read#" + hash(pipeline) + "#" }
 
-// readName names an overwrite read's partitions: readName#BUCKET. Its last
-// part, the read's start, tags the items it writes.
+// readName names an overwrite read, whose partitions readPart names.
 func readName(pipeline, stream string, start time.Time) string {
 	return readPrefix(pipeline) + hash(stream) + "#" + strconv.FormatInt(start.UnixMicro(), 10)
 }
+
+// readPart is a bucket's partition of the read readName names.
+func readPart(read string, bucket int) string { return read + "#" + strconv.Itoa(bucket) }
+
+// readOf is the stream's hash, the read and its bucket of a partition of
+// the pipeline's reads, as readPart names it; false for any other
+// partition.
+func readOf(pipeline, p string) (stream, read string, bucket int, ok bool) {
+	rest, ok := strings.CutPrefix(p, readPrefix(pipeline))
+	if !ok {
+		return "", "", 0, false
+	}
+	parts := strings.Split(rest, "#")
+	if len(parts) != 3 || len(parts[0]) != len(hash()) {
+		return "", "", 0, false
+	}
+	_, terr := strconv.ParseInt(parts[1], 10, 64)
+	b, berr := strconv.Atoi(parts[2])
+	if terr != nil || berr != nil {
+		return "", "", 0, false
+	}
+	return parts[0], strings.TrimSuffix(p, "#"+parts[2]), b, true
+}
+
+// readTag is what a read's items are tagged with: its start, readName's
+// last part.
+func readTag(read string) string { return read[strings.LastIndex(read, "#")+1:] }
 
 func fenceKey(pipeline string) map[string]types.AttributeValue {
 	return map[string]types.AttributeValue{"p": str("fence#" + pipeline), "n": str("-")}
@@ -229,21 +285,24 @@ func (w *writer) StartReads(ctx context.Context, starts map[string]time.Time) er
 	w.starts = starts
 	current := map[string]string{}
 	for stream, start := range starts {
-		current[hash(stream)] = readName(w.cfg.Pipeline, stream, start) + "#"
+		current[hash(stream)] = readName(w.cfg.Pipeline, stream, start)
 	}
 	markers, err := w.Markers(ctx)
 	if err != nil {
 		return err
 	}
 	return w.dropParts(ctx, readPrefix(w.cfg.Pipeline), func(p string) bool {
+		sh, read, _, ok := readOf(w.cfg.Pipeline, p)
+		if !ok {
+			return false
+		}
 		for _, m := range markers {
-			if m.Swap != "" && strings.HasPrefix(p, m.Swap+"#") {
+			if m.Swap == read {
 				return false
 			}
 		}
-		sh, _, _ := strings.Cut(strings.TrimPrefix(p, readPrefix(w.cfg.Pipeline)), "#")
 		cur, ok := current[sh]
-		return ok && !strings.HasPrefix(p, cur)
+		return ok && read != cur
 	})
 }
 
@@ -258,7 +317,7 @@ func (w *writer) lane(e destination.Epoch, stream string) *laneStream {
 	}
 	ls := w.epochs[e][stream]
 	if ls == nil {
-		ls = &laneStream{buckets: map[int]bool{}}
+		ls = &laneStream{parts: map[int]string{}}
 		if start, ok := w.starts[stream]; ok && w.streams[stream].Mode == destination.Overwrite {
 			ls.read = readName(w.cfg.Pipeline, stream, start)
 		}
@@ -352,8 +411,9 @@ func (w *writer) stage(ctx context.Context, e destination.Epoch, stream string, 
 				r.item[rowColumn] = str(order(e, w.cfg.Lane, w.row))
 			}
 		}
+		part := stagePart(w.cfg.Pipeline, stream, e, w.cfg.Lane, r.bucket)
 		it := map[string]types.AttributeValue{
-			"p": str(stagePart(w.cfg.Pipeline, stream, e, w.cfg.Lane, r.bucket)),
+			"p": str(part),
 			"n": str(order(e, w.cfg.Lane, w.row)),
 			"d": &types.AttributeValueMemberM{Value: r.item},
 		}
@@ -366,7 +426,7 @@ func (w *writer) stage(ctx context.Context, e destination.Epoch, stream string, 
 		if n := size(it); n > maxItem {
 			return dataInvalid(fmt.Errorf("dynamodb: a row of stream %q is about %d bytes as DynamoDB counts them, with what staging adds, over the 400 KB an item can be", stream, n))
 		}
-		ls.buckets[r.bucket] = true
+		ls.parts[r.bucket] = part
 		reqs = append(reqs, types.WriteRequest{PutRequest: &types.PutRequest{Item: it}})
 	}
 	if err := writeBatches(ctx, w.db, w.control, reqs); err != nil {
@@ -506,8 +566,10 @@ func (w *writer) rows(cfg destination.Stream, batch arrow.RecordBatch, patch boo
 }
 
 // rowKey is a row's key in its stream's table: for a key of more than two
-// columns, their values as a DynamoDB JSON list; unkeyed, its _openetl_id
-// alone, which stage completes.
+// columns, their values as a DynamoDB JSON list, numbers spelled as
+// parseNumber spells them, so that 1.0 and 1 are one key, as they are in a
+// key of one or two columns; unkeyed, its _openetl_id alone, which stage
+// completes.
 func rowKey(cfg destination.Stream, keys []keyAttr, item map[string]types.AttributeValue) (map[string]types.AttributeValue, error) {
 	switch {
 	case !keyed(cfg):
@@ -521,9 +583,43 @@ func rowKey(cfg destination.Stream, keys []keyAttr, item map[string]types.Attrib
 		if !ok {
 			return nil, dataInvalid(fmt.Errorf("key column %q is null", c))
 		}
-		vals[i] = v
+		vals[i] = normalized(v)
 	}
 	return map[string]types.AttributeValue{keyColumn: str(string(appendJSON(nil, &types.AttributeValueMemberL{Value: vals}, true)))}, nil
+}
+
+// normalized is av with its numbers, in it at any depth, spelled as
+// parseNumber spells them, as DynamoDB compares them: 1.0 as 1.
+func normalized(av types.AttributeValue) types.AttributeValue {
+	spell := func(s string) string {
+		if n, err := parseNumber(s); err == nil {
+			return n.text
+		}
+		return s
+	}
+	switch v := av.(type) {
+	case *types.AttributeValueMemberN:
+		return num(spell(v.Value))
+	case *types.AttributeValueMemberNS:
+		out := make([]string, len(v.Value))
+		for i, e := range v.Value {
+			out[i] = spell(e)
+		}
+		return &types.AttributeValueMemberNS{Value: out}
+	case *types.AttributeValueMemberL:
+		out := make([]types.AttributeValue, len(v.Value))
+		for i, e := range v.Value {
+			out[i] = normalized(e)
+		}
+		return &types.AttributeValueMemberL{Value: out}
+	case *types.AttributeValueMemberM:
+		out := make(map[string]types.AttributeValue, len(v.Value))
+		for k, e := range v.Value {
+			out[k] = normalized(e)
+		}
+		return &types.AttributeValueMemberM{Value: out}
+	}
+	return av
 }
 
 // keyOf is an item's key in a table keyed on keys.
@@ -534,7 +630,7 @@ func keyOf(keys []keyAttr, item map[string]types.AttributeValue) (map[string]typ
 		if !ok {
 			return nil, dataInvalid(fmt.Errorf("key column %q is null", k.name))
 		}
-		kv, err := asKey(v, k.typ)
+		kv, err := asKey(normalized(v), k.typ)
 		if err != nil {
 			return nil, dataInvalid(fmt.Errorf("key column %q: %w", k.name, err))
 		}
@@ -563,16 +659,18 @@ type staged struct {
 type stagedStream struct {
 	Name string `json:"name"`
 	// Its table; empty where the lane had no rows of it.
-	Target string                `json:"target,omitempty"`
-	Mode   destination.WriteMode `json:"mode"`
-	Key    []string              `json:"key,omitempty"`
-	Dedupe destination.Dedupe    `json:"dedupe,omitempty"`
-	Hard   bool                  `json:"hard,omitempty"`
-	Rows   int64                 `json:"rows,omitempty"`
-	// The buckets the lane staged rows in.
-	Buckets []int  `json:"buckets,omitempty"`
-	Read    string `json:"read,omitempty"`
-	Ended   bool   `json:"ended,omitempty"`
+	Target string          `json:"target,omitempty"`
+	Mode   docstore.Mode   `json:"mode"`
+	Key    []string        `json:"key,omitempty"`
+	Dedupe docstore.Dedupe `json:"dedupe,omitempty"`
+	Hard   bool            `json:"hard,omitempty"`
+	Rows   int64           `json:"rows,omitempty"`
+	// How many buckets the lane spread its rows over, and the partitions
+	// it staged rows in, by bucket.
+	Buckets int            `json:"buckets"`
+	Parts   map[int]string `json:"parts,omitempty"`
+	Read    string         `json:"read,omitempty"`
+	Ended   bool           `json:"ended,omitempty"`
 	// Every lane's staged partitions, by bucket, in lane order, once
 	// mergeLanes has merged them.
 	parts map[int][]string
@@ -583,8 +681,10 @@ func (s stagedStream) config() destination.Stream {
 	if !s.Hard {
 		d = destination.SoftDelete
 	}
-	return destination.Stream{Name: s.Name, Mode: s.Mode, PrimaryKey: s.Key, Dedupe: s.Dedupe, Deletes: d}
+	return destination.Stream{Name: s.Name, Mode: destination.WriteMode(s.Mode), PrimaryKey: s.Key, Dedupe: destination.Dedupe(s.Dedupe), Deletes: d}
 }
+
+func (s stagedStream) overwrite() bool { return destination.WriteMode(s.Mode) == destination.Overwrite }
 
 func (w *writer) PreCommit(_ context.Context, e destination.Epoch) (destination.Staged, error) {
 	st := staged{Generation: e.Generation, N: e.N, Lane: w.cfg.Lane}
@@ -593,9 +693,9 @@ func (w *writer) PreCommit(_ context.Context, e destination.Epoch) (destination.
 	for _, name := range slices.Sorted(maps.Keys(lanes)) {
 		ls, cfg := lanes[name], w.streams[name]
 		st.Streams = append(st.Streams, stagedStream{
-			Name: name, Target: ls.target, Mode: cfg.Mode, Key: cfg.PrimaryKey, Dedupe: cfg.Dedupe,
+			Name: name, Target: ls.target, Mode: docstore.Mode(cfg.Mode), Key: cfg.PrimaryKey, Dedupe: docstore.Dedupe(cfg.Dedupe),
 			Hard: cfg.Deletes == destination.HardDelete, Rows: ls.rows, Read: ls.read, Ended: ls.ended,
-			Buckets: slices.Sorted(maps.Keys(ls.buckets)),
+			Buckets: buckets, Parts: ls.parts,
 		})
 	}
 	return json.Marshal(st)
@@ -620,16 +720,25 @@ func (w *writer) mergeLanes(e destination.Epoch, committables []destination.Stag
 		for _, s := range st.Streams {
 			m := byName[s.Name]
 			if m == nil {
-				m = &stagedStream{Name: s.Name, Mode: s.Mode, Key: s.Key, Dedupe: s.Dedupe, Hard: s.Hard, parts: map[int][]string{}}
+				m = &stagedStream{Name: s.Name, Mode: s.Mode, Key: s.Key, Dedupe: s.Dedupe, Hard: s.Hard, Buckets: s.Buckets, parts: map[int][]string{}}
 				byName[s.Name] = m
 				order = append(order, s.Name)
+			}
+			switch {
+			case s.Buckets < 1:
+				return nil, fmt.Errorf("dynamodb: lane %d's committable of epoch %d.%d doesn't say how many buckets %s's rows are in", st.Lane, e.Generation, e.N, s.Name)
+			case s.Buckets != m.Buckets:
+				return nil, fmt.Errorf("dynamodb: lane %d's committable of epoch %d.%d spreads %s over %d buckets, and another lane's over %d", st.Lane, e.Generation, e.N, s.Name, s.Buckets, m.Buckets)
 			}
 			m.Target = cmpOr(m.Target, s.Target)
 			m.Read = cmpOr(m.Read, s.Read)
 			m.Ended = m.Ended || s.Ended
 			m.Rows += s.Rows
-			for _, b := range s.Buckets {
-				m.parts[b] = append(m.parts[b], stagePart(w.cfg.Pipeline, s.Name, e, st.Lane, b))
+			for _, b := range slices.Sorted(maps.Keys(s.Parts)) {
+				if b < 0 || b >= s.Buckets {
+					return nil, fmt.Errorf("dynamodb: lane %d's committable of epoch %d.%d has %s's bucket %d of %d", st.Lane, e.Generation, e.N, s.Name, b, s.Buckets)
+				}
+				m.parts[b] = append(m.parts[b], s.Parts[b])
 			}
 		}
 	}
@@ -676,6 +785,9 @@ func markerAttribute(m marker) types.AttributeValue {
 	if m.Hard {
 		v["h"] = &types.AttributeValueMemberBOOL{Value: true}
 	}
+	if m.Buckets > 0 {
+		v["b"] = num(strconv.Itoa(m.Buckets))
+	}
 	return &types.AttributeValueMemberM{Value: v}
 }
 
@@ -689,11 +801,17 @@ func markerOf(stream string, v map[string]types.AttributeValue) marker {
 	}
 	hard, _ := v["h"].(*types.AttributeValueMemberBOOL)
 	m.Hard = hard != nil && hard.Value
+	if b := uintOf(v["b"]); b <= math.MaxInt32 {
+		m.Buckets = int(b)
+	}
 	return m
 }
 
 // The fence item's attributes: gen, its generation, and applied, a map of
-// each stream's marker by its name.
+// each stream's marker by its name: g and n, the epoch that applied it, and
+// while a read that ended in it takes its target's place, swap, the read,
+// t, the target, k, the key's columns, h, true for hard deletes, and b, the
+// read's buckets.
 
 func uintOf(av types.AttributeValue) uint64 {
 	if n, ok := av.(*types.AttributeValueMemberN); ok {
@@ -745,11 +863,36 @@ func (w *writer) SetMarkers(ctx context.Context, ms []marker) error {
 	for _, m := range ms {
 		markers[m.Stream] = m
 	}
+	return w.writeMarkers(ctx, markers)
+}
+
+// trimMarkers drops the markers of epochs before an applied one, e, but
+// those with a swap still to do. Recovery checks only HEAD's markers, and
+// HEAD never moves back past an applied epoch; a lost one moves it back to
+// the record before, whose markers it then checks. A stream's marker stays
+// only while it's of HEAD's epoch, then, so the fence item holds the
+// markers of an epoch's streams, not of every stream the pipeline has had.
+func (w *writer) trimMarkers(ctx context.Context, e destination.Epoch) error {
+	markers, err := w.Markers(ctx)
+	if err != nil {
+		return err
+	}
+	kept := maps.Clone(markers)
+	maps.DeleteFunc(kept, func(_ string, m marker) bool { return m.N < e.N && m.Swap == "" })
+	if len(kept) == len(markers) {
+		return nil
+	}
+	return w.writeMarkers(ctx, kept)
+}
+
+// writeMarkers replaces the fence item's markers, unless a newer generation
+// has raised the fence.
+func (w *writer) writeMarkers(ctx context.Context, markers map[string]marker) error {
 	applied := map[string]types.AttributeValue{}
 	for name, m := range markers {
 		applied[name] = markerAttribute(m)
 	}
-	_, err = w.db.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+	_, err := w.db.UpdateItem(ctx, &dynamodb.UpdateItemInput{
 		TableName: aws.String(w.control), Key: fenceKey(w.cfg.Pipeline),
 		UpdateExpression:          aws.String("SET #a = :a"),
 		ConditionExpression:       aws.String("#g <= :g"),
@@ -760,7 +903,7 @@ func (w *writer) SetMarkers(ctx context.Context, ms []marker) error {
 		return destination.ErrFenced
 	}
 	if err != nil {
-		return classify(fmt.Errorf("dynamodb: mark %s applied: %w", w.cfg.Pipeline, err))
+		return classify(fmt.Errorf("dynamodb: write %s's markers: %w", w.cfg.Pipeline, err))
 	}
 	return nil
 }
@@ -785,7 +928,7 @@ func (w *writer) Commit(ctx context.Context, e destination.Epoch, committables [
 // its read's partitions, until the read ends and swap writes them.
 // collapsed: the rows dedupe skipped.
 func (w *writer) Apply(ctx context.Context, s stagedStream) (collapsed uint64, err error) {
-	if s.Mode == destination.Overwrite {
+	if s.overwrite() {
 		return w.copyToRead(ctx, s)
 	}
 	return w.applyParts(ctx, s.config(), s.Target, s.parts, "")
@@ -801,7 +944,7 @@ func (w *writer) copyToRead(ctx context.Context, s stagedStream) (collapsed uint
 		for _, p := range parts {
 			var reqs []types.WriteRequest
 			err := w.query(ctx, p, func(it map[string]types.AttributeValue) error {
-				if d, ok := it["d"].(*types.AttributeValueMemberM); ok && it["x"] == nil && s.Dedupe == destination.DedupeEpoch {
+				if d, ok := it["d"].(*types.AttributeValueMemberM); ok && it["x"] == nil && destination.Dedupe(s.Dedupe) == destination.DedupeEpoch {
 					id := stringOf(d.Value[idColumn])
 					if seen[id] {
 						collapsed++
@@ -809,7 +952,7 @@ func (w *writer) copyToRead(ctx context.Context, s stagedStream) (collapsed uint
 					}
 					seen[id] = true
 				}
-				it["p"] = str(fmt.Sprintf("%s#%d", s.Read, b))
+				it["p"] = str(readPart(s.Read, b))
 				reqs = append(reqs, types.WriteRequest{PutRequest: &types.PutRequest{Item: it}})
 				return nil
 			})
@@ -834,10 +977,13 @@ func (w *writer) Swap(ctx context.Context, m marker) error {
 	if m.Swap == "" {
 		return nil
 	}
-	tag := m.Swap[strings.LastIndex(m.Swap, "#")+1:]
+	if m.Buckets < 1 {
+		return fmt.Errorf("dynamodb: %s's marker swaps in %s, and doesn't say how many buckets its rows are in", m.Stream, m.Swap)
+	}
+	tag := readTag(m.Swap)
 	parts := map[int][]string{}
-	for b := range buckets {
-		parts[b] = []string{fmt.Sprintf("%s#%d", m.Swap, b)}
+	for b := range m.Buckets {
+		parts[b] = []string{readPart(m.Swap, b)}
 	}
 	cfg := destination.Stream{Name: m.Stream, Mode: destination.Overwrite, PrimaryKey: m.Key, Deletes: destination.SoftDelete}
 	if m.Hard {
@@ -854,7 +1000,7 @@ func (w *writer) Swap(ctx context.Context, m marker) error {
 			return err
 		}
 	}
-	m.Swap, m.Key, m.Hard = "", nil, false
+	m.Swap, m.Key, m.Hard, m.Buckets = "", nil, false, 0
 	return w.SetMarkers(ctx, []marker{m})
 }
 
@@ -1256,11 +1402,14 @@ func (w *writer) Recover(ctx context.Context, gen uint64, e destination.Epoch, c
 			return 0, err
 		}
 	}
-	prefix := stagePrefix(w.cfg.Pipeline)
-	return rec, w.dropParts(ctx, prefix, func(p string) bool {
-		g, _, _ := strings.Cut(strings.TrimPrefix(p, prefix), "#")
-		v, err := strconv.ParseUint(g, 10, 64)
-		return err == nil && v < gen
+	if !e.IsZero() && rec != destination.Lost {
+		if err := w.trimMarkers(ctx, e); err != nil {
+			return 0, err
+		}
+	}
+	return rec, w.dropParts(ctx, stagePrefix(w.cfg.Pipeline), func(p string) bool {
+		e, _, _, ok := stagedOf(w.cfg.Pipeline, p)
+		return ok && e.Generation < gen
 	})
 }
 
@@ -1273,9 +1422,9 @@ func (w *writer) settleRecorded(ctx context.Context, e destination.Epoch, commit
 }
 
 func (w *writer) Mark(s stagedStream, e destination.Epoch) marker {
-	m := docstore.Mark(e, s.Name, s.Mode == destination.Overwrite && s.Ended, s.Read, s.Target)
+	m := docstore.Mark(e, s.Name, s.overwrite() && s.Ended, s.Read, s.Target)
 	if m.Swap != "" {
-		m.Key, m.Hard = s.Key, s.Hard
+		m.Key, m.Hard, m.Buckets = s.Key, s.Hard, s.Buckets
 	}
 	return m
 }

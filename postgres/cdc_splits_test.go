@@ -461,9 +461,9 @@ func TestCDCRestartsMidSnapshotUnderWrites(t *testing.T) {
 	sameRows(t, merged(append(first.changes(t, "users"), rest.changes(t, "users")...)), e.rows("users"))
 }
 
-// A state from before ranges goes on as one range, in the format it came in,
-// however many lanes the read has.
-func TestCDCReadsASnapshotStateFromBeforeRanges(t *testing.T) {
+// A snapshot's state at one position, as a read on one lane sends, goes on
+// as one range, in that format, however many lanes the next read has.
+func TestCDCReadsASnapshotStateOfOnePositionOnMoreLanes(t *testing.T) {
 	e := newSourceEnv(t)
 	e.exec("CREATE TABLE $schema.users (id int PRIMARY KEY, name text, doc text)")
 	e.exec("INSERT INTO $schema.users SELECT i, 'n' || i, NULL FROM generate_series(1, 100) i")

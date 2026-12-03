@@ -1256,7 +1256,7 @@ func TestSourceSplitsStartAtLatest(t *testing.T) {
 }
 
 // An offset below its partition's start is lost, when asked for the splits
-// and when read; a split at its beginning reads what's left.
+// and when read; splits from no read before read what's left.
 func TestSourceSplitPositionLost(t *testing.T) {
 	topic := uniq("retained")
 	createTopic(t, topic, 1)
@@ -1269,7 +1269,7 @@ func TestSourceSplitPositionLost(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := newSource(t, map[string]any{"topics": []string{topic}})
-	lost := []source.Split{{ID: "p0", State: encodeOffset(3, "")}}
+	lost := []source.Split{{ID: "p0", State: counted(3, "", 1)}}
 	wantLost := func(err error) {
 		t.Helper()
 		var coded interface{ ErrorCode() protocolv1.ErrorCode }
@@ -1280,7 +1280,7 @@ func TestSourceSplitPositionLost(t *testing.T) {
 	_, err := s.Splits(t.Context(), source.ConfiguredStream{Name: topic}, lost)
 	wantLost(err)
 	wantLost(s.Read(t.Context(), source.ReadRequest{Pipeline: "p", Streams: []source.ConfiguredStream{{Name: topic, SyncMode: source.Stream, Splits: lost}}}, newSplitCapture(map[string][]source.Split{topic: lost})))
-	c := readSplits(t, s, topic, []source.Split{{ID: "p0"}})
+	c := readSplits(t, s, topic, splitsOf(t, s, topic, nil))
 	if n := c.count(); n != 4 {
 		t.Errorf("read %d rows of the 4 left", n)
 	}

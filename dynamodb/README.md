@@ -174,7 +174,7 @@ A redo reads items as the table holds them then: a scan's or a snapshot's items,
 Each stream becomes a table named `NAMESPACE.TABLE` when the pipeline sets `destination.namespace`, or else `tablePrefix` and `TABLE`. `TABLE` is the name the pipeline's `destination.tables` gives the stream, or its name as `destination.naming` gives it, with `_` in place of anything DynamoDB doesn't take in a name. A name must come to 3–255 characters. `ApplySchema` creates each table with on-demand billing, keyed on:
 
 - the stream's primary key, where it's merged or overwritten with one: its first column as the partition key and its second as the sort key, each `N` for numbers, `B` for binaries and `S` for the rest;
-- `_openetl_key`, a string of the key's values in DynamoDB JSON, such as `{"L":[{"N":"1"},{"S":"x"}]}`, for a key of more than two columns;
+- `_openetl_key`, a string of the key's values in DynamoDB JSON, such as `{"L":[{"N":"1"},{"S":"x"}]}`, for a key of more than two columns. Numbers are spelled without an exponent or trailing zeros, so `1.0` and `1` are one key, as they are in a key of one or two columns;
 - `_openetl_id`, with `_openetl_row` as the sort key, for a stream appended or overwritten without a key.
 
 An existing table keeps its key, and must be keyed on the attributes the stream needs, or the sync fails with `CONFIG_INVALID`.
@@ -273,5 +273,5 @@ An item has no column types. A new column is a new attribute, and a widened colu
 
 - An item is at most 400 KB. A row past that, by the connector's own count with what staging adds, fails the write with `DATA_INVALID`. The count is an overestimate: numbers are counted by their digits.
 - A value DynamoDB refuses fails the write with `DATA_INVALID`, such as an empty string in a key, or JSON nested deeper than 32 levels.
-- The fence item holds every stream's marker, so a pipeline's markers must fit its 400 KB.
+- The fence item holds the markers of the streams applied in the epoch an attempt last recovered, or since, and of each overwrite whose switch isn't done; recovery drops the rest. Those markers must fit its 400 KB.
 - When a pipeline is deleted, OpenETL's teardown removes its fence item and its staging from every table named `…_openetl_state` that the credentials can list. Leave out of `_openetl_state` anything that isn't the connector's. The table stays.

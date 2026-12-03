@@ -932,7 +932,7 @@ func TestReadOrderChangedBetweenAttempts(t *testing.T) {
 // collation, which orders its text another way: a read resumed from there,
 // or read again up to there, fails as lost, rather than leave out the rows
 // the new order puts before its position. A state without the key's
-// collations, as one written before states had them, resumes as before.
+// collations fails as lost too.
 func TestReadKeyCollationChangedBetweenAttempts(t *testing.T) {
 	eachServer(t, func(t *testing.T, srv testServer) {
 		e := newSourceEnv(t, srv)
@@ -952,11 +952,14 @@ func TestReadKeyCollationChangedBetweenAttempts(t *testing.T) {
 			}
 			delete(st, "collations")
 			cs.State, _ = json.Marshal(st)
+			if err := s.Read(t.Context(), source.ReadRequest{Streams: []source.ConfiguredStream{cs}, Lanes: 1}, &eventLog{}); codeOf(err) != protocolv1.ErrorCode_ERROR_CODE_POSITION_LOST {
+				t.Errorf("%v from %s, without its key's collations: %v", cs.SyncMode, cs.State, err)
+			}
+			cs.State = []byte(first[j].state)
 			rest := readLog(t, s, cs)
 			if got, want := len(rowsOf(rest, -1, len(rest))), 4-len(rowsOf(first, -1, j)); got != want {
 				t.Fatalf("%v from %s: %d rows, not %d", cs.SyncMode, cs.State, got, want)
 			}
-			cs.State = []byte(first[j].state)
 			parts = append(parts, cs)
 		}
 		e.exec("ALTER TABLE $db.names MODIFY id varchar(10) COLLATE utf8mb4_bin")

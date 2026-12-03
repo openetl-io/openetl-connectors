@@ -185,8 +185,8 @@ func TestSourceIncrementalCompletesWhereItIsAsked(t *testing.T) {
 
 // A cursor's NaN and infinities are never read, as its nulls aren't, and
 // don't hold the next read's floor above the values written after them,
-// whole or in splits. A floor at one, as earlier versions took, reads from
-// the start.
+// whole or in splits. A state with its floor at NaN or infinity, above
+// every value the read takes, has lost its position.
 func TestIncrementalSkipsNonFiniteCursors(t *testing.T) {
 	e := newSourceEnv(t)
 	s := e.source(`, "chunkRows": 10`)
@@ -207,8 +207,8 @@ func TestIncrementalSkipsNonFiniteCursors(t *testing.T) {
 		if got := mustReadIncremental(t, s, typ+"s", "v", first.last(typ+"s")).column(typ+"s", "id"); !slices.Equal(got, []string{"1", "6"}) {
 			t.Errorf("%s: the next read read %q", typ, got)
 		}
-		if got := mustReadIncremental(t, s, typ+"s", "v", `{"since":"`+c.stuck+`"}`).column(typ+"s", "id"); !slices.Equal(got, []string{"1", "6"}) {
-			t.Errorf("%s: a read from %s read %q", typ, c.stuck, got)
+		if got, err := readIncremental(t, s, typ+"s", "v", `{"since":"`+c.stuck+`"}`); codeOf(err) != protocolv1.ErrorCode_ERROR_CODE_POSITION_LOST {
+			t.Errorf("%s: a read from %s: %v, read %q", typ, c.stuck, err, got.column(typ+"s", "id"))
 		}
 	}
 

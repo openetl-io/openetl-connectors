@@ -257,7 +257,7 @@ type sourceState struct {
 	// incremental read, its cursor value first.
 	After []string `json:"after,omitempty"`
 	// The names of the primary key's columns, in key order, that After and
-	// the key range are of. None in a state from before they were kept.
+	// the key range are of.
 	Key []string `json:"key,omitempty"`
 	// Set once a table without a primary key has been read.
 	Done bool `json:"done,omitempty"`
@@ -374,7 +374,7 @@ func sameOrder(t table, st sourceState) error {
 	if st.After == nil && st.Lo == nil && st.Hi == nil {
 		return nil
 	}
-	if len(t.key) == 0 || st.Key != nil && !slices.Equal(st.Key, t.keyNames()) {
+	if len(t.key) == 0 || !slices.Equal(st.Key, t.keyNames()) {
 		return positionLost("sqlserver: %s was read in the order of its primary key's columns %q, and its primary key's columns are now %q; "+
 			"the read can't go on from where it was, and the stream needs a reset to read it from the start", t.name, st.Key, t.keyNames())
 	}

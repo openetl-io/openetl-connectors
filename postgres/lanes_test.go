@@ -351,30 +351,6 @@ func TestRecoverOfAPartlyAppliedEpochNeedsItsStaging(t *testing.T) {
 	}
 }
 
-// A descriptor from before lanes reads as one lane's.
-func TestDescriptorsFromBeforeLanes(t *testing.T) {
-	env := newEnv(t)
-	ctx := t.Context()
-	w := env.open(1, destination.ScopePipeline, "users")
-	recov(t, w, 1, destination.Epoch{}, nil)
-	e1 := destination.Epoch{Generation: 1, N: 1}
-	write(t, w, e1, "users", batch(t, []arrow.Field{idField}, `[{"id": 1}, {"id": 2}]`))
-	name := sqlstage.StagingName("p1", "users", e1, 0)
-	precommit(t, w, e1)
-	old, err := json.Marshal(map[string]any{"generation": 1, "epoch": 1, "streams": []map[string]any{{"name": "users", "table": "users", "staging": name}}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	w2 := env.open(2, destination.ScopePipeline, "users")
-	r, err := w2.Recover(ctx, 2, e1, []destination.Staged{old})
-	if err != nil || r != destination.Redone {
-		t.Fatalf("Recover = %v, %v, want redone", r, err)
-	}
-	if n := env.count("SELECT count(*) FROM $schema.users"); n != 2 {
-		t.Errorf("%d rows, want 2", n)
-	}
-}
-
 // A batch wider than its lane's staging starts a staging table of its own,
 // instead of changing a column's type; the apply reads them as one.
 func TestAWiderBatchStartsAStagingTableOfItsOwn(t *testing.T) {

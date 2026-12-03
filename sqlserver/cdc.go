@@ -51,8 +51,7 @@ type cdcState struct {
 	// Change tracking: a read of the changes up to a version, partly done.
 	Poll *trackingPoll `json:"poll,omitempty"`
 	// The position the table's snapshot started at, where a read again
-	// from no state reads it from. Empty in a state from before the source
-	// kept it.
+	// from no state reads it from.
 	Origin string `json:"origin,omitempty"`
 }
 

@@ -16,6 +16,7 @@ For people and coding agents. [CONTRIBUTING.md](CONTRIBUTING.md) has how to buil
 - Each connector runs the SDK's conformance suite (`sdk/go/conformance`) in its `conformance_test.go`. A new connector does too, and needs what [CONTRIBUTING.md](CONTRIBUTING.md#a-new-connector) lists for CI to check it.
 - **Comments** only where they're needed: contracts, behaviour that isn't obvious, units, and what nil or zero means. Don't restate names, and don't point to documents outside these repositories.
 - **No `//nolint`.** Fix what the linter found; for integer conversions, bound the value first or make the types match.
+- **What a connector persists, a later version reads back:** a source's states, a destination's committables and markers, and the names of what it stages, which cleanup reads back. A state or a committable is JSON with a `json` tag naming each field, read ignoring fields it doesn't know, and spells an SDK enum by name, never by its number. `connectortest.Persisted` holds the JSON of a value with every field set, in each package's test; a name's test holds the name and what cleanup reads back from it. Add a field rather than rename or retype one, and keep the code that spells a name beside the code that reads it back.
 
 ## Docs
 
