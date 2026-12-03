@@ -153,7 +153,7 @@ func commitStoppedAt(t *testing.T, mode destination.WriteMode, k int) int {
 				t.Errorf("%s: the manifest lists %v, want %v", s, got, after)
 			}
 			for _, key := range e.keys(s + "/" + readsDir + "/") {
-				if !strings.HasPrefix(key, readDir(s, time.UnixMicro(2))) {
+				if !strings.HasPrefix(key, readDir(s, "p1", time.UnixMicro(2))) {
 					t.Errorf("%s: an older read's %s stays", s, key)
 				}
 			}
@@ -181,7 +181,7 @@ func TestCommitOrder(t *testing.T) {
 		{Name: "a", Table: "a"},
 		{Name: "b", Table: "b", Read: "5", Ended: true},
 	}}
-	dirs := []string{"a/", readDir("b", time.UnixMicro(5))}
+	dirs := []string{"a/", readDir("b", "p1", time.UnixMicro(5))}
 	// The keys on f a stream's manifest and marker wait for, by their keys.
 	waits := map[string][]string{}
 	var markers []string

@@ -660,7 +660,7 @@ func TestUnoffered(t *testing.T) {
 // leaves the producer's transaction to commit.
 func TestTransactionalIDsCheckLeavesAProducerBe(t *testing.T) {
 	c := fakeCluster(t)
-	cl, err := kgo.NewClient(kgo.SeedBrokers(c.ListenAddrs()...), kgo.TransactionalID("openetl-p-0"), kgo.DefaultProduceTopic("t"))
+	cl, err := kgo.NewClient(kgo.SeedBrokers(c.ListenAddrs()...), kgo.TransactionalID(transactionalID("openetl-", "p", 0, 0)), kgo.DefaultProduceTopic("t"))
 	if err != nil {
 		t.Fatal(err)
 	}

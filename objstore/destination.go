@@ -16,7 +16,8 @@
 // its names. An overwrite's files go to a directory of the read's, and the
 // epoch the read ends in swaps the table's manifest to them with the
 // store's conditional write, which refuses to move it back to an older
-// epoch's.
+// epoch's of the same pipeline. Another pipeline's manifest is replaced:
+// the last read committed wins.
 package objstore
 
 import (
@@ -62,11 +63,16 @@ const (
 	defaultFileSize = 256 << 20
 	// What the destination keeps besides tables, under the URL.
 	reserved = "_openetl"
-	// Below an overwritten table's directory: the reads' files, and the
-	// manifest that lists the last read's, as Delta Lake's symlink manifest
-	// does, for Athena, Trino, Spark and the like.
+	// Below an overwritten table's directory: each pipeline's reads' files,
+	// and the manifest that lists the last read's, as Delta Lake's symlink
+	// manifest does, for Athena, Trino, Spark and the like.
 	readsDir     = "_reads"
 	manifestPath = "_symlink_format_manifest/manifest"
+	// The format of the manifest's metadata and of the markers' bodies. A
+	// manifest of a later format is one a newer version of the connector
+	// wrote, which this one refuses to replace.
+	manifestFormat = 1
+	markerFormat   = 1
 )
 
 // DestinationCapabilities: files appear as Commit copies them, so an epoch is
@@ -143,7 +149,7 @@ func (d *Destination) Open(ctx context.Context, cfg destination.OpenConfig) (des
 			return nil, fmt.Errorf("objstore: stream %q: only append and overwrite writes are supported", s.Name)
 		}
 	}
-	if cfg.Pipeline == "" || strings.ContainsAny(cfg.Pipeline, "/.") {
+	if !nameable(cfg.Pipeline) {
 		return nil, fmt.Errorf("objstore: pipeline %q can't name files", cfg.Pipeline)
 	}
 	b, err := d.bucket(ctx)
@@ -157,6 +163,11 @@ func (d *Destination) Open(ctx context.Context, cfg destination.OpenConfig) (des
 		parts: map[uint64]map[string]*epochFiles{}, ended: map[uint64][]string{},
 		tables: map[string]string{},
 	}, nil
+}
+
+// nameable: a pipeline's ID can be a directory's name, and part of a file's.
+func nameable(pipeline string) bool {
+	return pipeline != "" && !strings.ContainsAny(pipeline, "/.")
 }
 
 type writer struct {
@@ -203,9 +214,16 @@ type stagedFile struct {
 func (w *writer) staging() string { return reserved + "/" + w.cfg.Pipeline + "/staging/" }
 
 // marker is the key whose object says the stream's part of the epoch is
-// applied.
+// applied. Only its existence is read back.
 func (w *writer) marker(stream string, epoch, gen uint64) string {
 	return fmt.Sprintf("%s/%s/loads/%s/%020d-g%020d.json", reserved, w.cfg.Pipeline, url.PathEscape(stream), epoch, gen)
+}
+
+// markerBody is a marker's content: the files the stream's part of the epoch
+// put in place.
+type markerBody struct {
+	Format int          `json:"format"`
+	Files  []stagedFile `json:"files"`
 }
 
 // tableOf is the stream's table directory, as sc names it.
@@ -237,9 +255,10 @@ func (w *writer) knownTable(stream string) string {
 	return stream
 }
 
-// readDir is where an overwrite read that started at start keeps its files.
-func readDir(table string, start time.Time) string {
-	return fmt.Sprintf("%s/%s/%020d/", table, readsDir, start.UnixMicro())
+// readDir is where the pipeline's overwrite read that started at start keeps
+// its files.
+func readDir(table, pipeline string, start time.Time) string {
+	return fmt.Sprintf("%s/%s/%s/%020d/", table, readsDir, pipeline, start.UnixMicro())
 }
 
 // epochFiles is what a stream wrote in an epoch: its closed files, and the
@@ -265,7 +284,7 @@ func (w *writer) startPart(e destination.Epoch, stream string, ef *epochFiles, s
 	ext := extension(w.d.cfg.Format, w.d.cfg.Compression)
 	dir := ef.table + "/"
 	if start, ok := w.starts[stream]; ok && w.mode(stream) == destination.Overwrite {
-		dir = readDir(ef.table, start)
+		dir = readDir(ef.table, w.cfg.Pipeline, start)
 	}
 	p := &part{schema: sc, file: stagedFile{
 		Staged: fmt.Sprintf("%s%d/%d/%s/part-%s%s", w.staging(), e.Generation, e.N, ef.table, k, ext),
@@ -530,7 +549,7 @@ func (w *writer) apply(ctx context.Context, d staged, st stagedStream, copies *s
 			return err
 		}
 	}
-	body, err := json.Marshal(st.Files)
+	body, err := json.Marshal(markerBody{Format: markerFormat, Files: st.Files})
 	if err != nil {
 		return err
 	}
@@ -555,30 +574,73 @@ func (w *writer) copyFile(ctx context.Context, stream string, f stagedFile) erro
 	return nil
 }
 
-// manifestState is what a table's manifest records of the epoch that wrote
-// it, in its object's metadata.
+// manifestState is what a table's manifest records, in its object's
+// metadata, of the pipeline and the epoch that wrote it.
 type manifestState struct {
+	// The pipeline's ID; empty where the manifest names none, as one that
+	// another tool wrote doesn't.
+	pipeline          string
 	epoch, generation uint64
 	// The read's start, in microseconds.
 	read int64
 }
 
+// The manifest's metadata keys.
+const (
+	mdFormat     = "format"
+	mdPipeline   = "pipeline"
+	mdEpoch      = "epoch"
+	mdGeneration = "generation"
+	mdRead       = "read"
+)
+
+func (m manifestState) metadata() map[string]string {
+	return map[string]string{
+		mdFormat:     strconv.Itoa(manifestFormat),
+		mdPipeline:   m.pipeline,
+		mdEpoch:      strconv.FormatUint(m.epoch, 10),
+		mdGeneration: strconv.FormatUint(m.generation, 10),
+		mdRead:       strconv.FormatInt(m.read, 10),
+	}
+}
+
+// manifestOf is the state a manifest's metadata md records. Without a
+// format, the manifest names no pipeline; a format later than
+// manifestFormat is an error.
+func manifestOf(md map[string]string) (manifestState, error) {
+	var m manifestState
+	format, err := strconv.ParseUint(md[mdFormat], 10, 64)
+	switch {
+	case err != nil || format == 0:
+		return m, nil
+	case format > manifestFormat:
+		return m, fmt.Errorf("its metadata is in format %d, which a newer version of the connector writes; this one writes format %d", format, manifestFormat)
+	}
+	m.pipeline = md[mdPipeline]
+	m.epoch, _ = strconv.ParseUint(md[mdEpoch], 10, 64)
+	m.generation, _ = strconv.ParseUint(md[mdGeneration], 10, 64)
+	m.read, _ = strconv.ParseInt(md[mdRead], 10, 64)
+	return m, nil
+}
+
+// before: m's epoch is older than n's. Only epochs of one pipeline compare.
 func (m manifestState) before(n manifestState) bool {
 	return m.epoch < n.epoch || m.epoch == n.epoch && m.generation < n.generation
 }
 
 func (w *writer) manifest(ctx context.Context, table string) (*version, manifestState, error) {
-	a, err := w.b.Attributes(ctx, table+"/"+manifestPath)
+	key := table + "/" + manifestPath
+	a, err := w.b.Attributes(ctx, key)
 	if gcerrors.Code(err) == gcerrors.NotFound {
 		return nil, manifestState{}, nil
 	}
 	if err != nil {
 		return nil, manifestState{}, err
 	}
-	var m manifestState
-	m.epoch, _ = strconv.ParseUint(a.Metadata["epoch"], 10, 64)
-	m.generation, _ = strconv.ParseUint(a.Metadata["generation"], 10, 64)
-	m.read, _ = strconv.ParseInt(a.Metadata["read"], 10, 64)
+	m, err := manifestOf(a.Metadata)
+	if err != nil {
+		return nil, m, fmt.Errorf("objstore: %s: %w", w.d.store.location(key), err)
+	}
 	return w.d.store.version(a), m, nil
 }
 
@@ -587,26 +649,43 @@ func (w *writer) manifest(ctx context.Context, table string) (*version, manifest
 const publishAttempts = 5
 
 // publish makes the read's files the table's: it writes the manifest that
-// lists them, unless an epoch as late or later wrote it, then drops older
-// reads. The conditional write keeps a stale attempt from moving the
-// manifest back.
+// lists them, then drops the pipeline's older reads. Over a manifest of the
+// same pipeline, it writes only if its epoch is the later; the conditional
+// write keeps a stale attempt from moving the manifest back. A manifest of
+// another pipeline, or of none, it replaces, as the last read committed,
+// and drops that pipeline's reads up to the one it listed; but a stale
+// attempt whose epoch the stream's marker shows applied leaves it.
 func (w *writer) publish(ctx context.Context, d staged, st stagedStream) error {
 	read, err := strconv.ParseInt(st.Read, 10, 64)
 	if err != nil {
 		return fmt.Errorf("objstore: stream %s's read %q: %w", st.Name, st.Read, err)
 	}
-	ours := manifestState{epoch: d.Epoch, generation: d.Generation, read: read}
+	ours := manifestState{pipeline: w.cfg.Pipeline, epoch: d.Epoch, generation: d.Generation, read: read}
 	key := st.Table + "/" + manifestPath
+	var replaced manifestState
 	for attempt := 1; ; attempt++ {
 		was, cur, err := w.manifest(ctx, st.Table)
 		if err != nil {
 			return fmt.Errorf("objstore: read %s: %w", key, err)
 		}
-		if was != nil && !cur.before(ours) {
-			ours = cur
-			break
+		replaced = manifestState{}
+		switch {
+		case was == nil:
+		case cur.pipeline == w.cfg.Pipeline && !cur.before(ours):
+			w.dropReads(ctx, st.Table, w.cfg.Pipeline, cur.read, false)
+			return nil
+		case cur.pipeline != w.cfg.Pipeline:
+			marker := w.marker(st.Name, d.Epoch, d.Generation)
+			applied, err := w.b.Exists(ctx, marker)
+			if err != nil {
+				return fmt.Errorf("objstore: read %s: %w", marker, err)
+			}
+			if applied {
+				return nil
+			}
+			replaced = cur
 		}
-		dir := readDir(st.Table, time.UnixMicro(read))
+		dir := readDir(st.Table, w.cfg.Pipeline, time.UnixMicro(read))
 		var lines []byte
 		it := w.b.List(&blob.ListOptions{Prefix: dir})
 		for {
@@ -619,10 +698,7 @@ func (w *writer) publish(ctx context.Context, d staged, st stagedStream) error {
 			}
 			lines = append(append(lines, w.d.store.location(obj.Key)...), '\n')
 		}
-		md := map[string]string{
-			"epoch": strconv.FormatUint(d.Epoch, 10), "generation": strconv.FormatUint(d.Generation, 10), "read": st.Read,
-		}
-		err = w.d.store.swap(ctx, w.b, key, lines, md, was, func() (*version, error) {
+		err = w.d.store.swap(ctx, w.b, key, lines, ours.metadata(), was, func() (*version, error) {
 			v, _, err := w.manifest(ctx, st.Table)
 			return v, err
 		})
@@ -641,14 +717,18 @@ func (w *writer) publish(ctx context.Context, d staged, st stagedStream) error {
 		}
 		break
 	}
-	w.dropReads(ctx, st.Table, ours.read)
+	w.dropReads(ctx, st.Table, w.cfg.Pipeline, read, false)
+	if replaced.pipeline != "" && nameable(replaced.pipeline) {
+		w.dropReads(ctx, st.Table, replaced.pipeline, replaced.read, true)
+	}
 	return nil
 }
 
-// dropReads deletes the table's reads that started before the one its
-// manifest lists, which nothing lists again. Best effort.
-func (w *writer) dropReads(ctx context.Context, table string, current int64) {
-	prefix := table + "/" + readsDir + "/"
+// dropReads deletes the pipeline's reads of the table that started before
+// current, or at it too with through, which no manifest lists again. Best
+// effort.
+func (w *writer) dropReads(ctx context.Context, table, pipeline string, current int64, through bool) {
+	prefix := table + "/" + readsDir + "/" + pipeline + "/"
 	it := w.b.List(&blob.ListOptions{Prefix: prefix, Delimiter: "/"})
 	for {
 		obj, err := it.Next(ctx)
@@ -656,7 +736,7 @@ func (w *writer) dropReads(ctx context.Context, table string, current int64) {
 			return
 		}
 		start, err := strconv.ParseInt(strings.TrimSuffix(strings.TrimPrefix(obj.Key, prefix), "/"), 10, 64)
-		if !obj.IsDir || err != nil || start >= current {
+		if !obj.IsDir || err != nil || start > current || start == current && !through {
 			continue
 		}
 		w.deleteAll(ctx, obj.Key)

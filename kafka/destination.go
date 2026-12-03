@@ -40,8 +40,8 @@ type DestinationConfig struct {
 	// The compacted topic holding each writer lane's marker of each epoch.
 	// Default _openetl_markers.
 	MarkerTopic string `json:"markerTopic"`
-	// Transactional IDs are this, the pipeline, and the producer's number.
-	// Default openetl-.
+	// Transactional IDs are this, the pipeline, the writer lane and the
+	// producer's slot, as transactionalID spells them. Default openetl-.
 	TransactionalIDPrefix string `json:"transactionalIdPrefix"`
 	// Follow each delete with a tombstone for its key.
 	Tombstones bool `json:"tombstones"`
@@ -49,12 +49,18 @@ type DestinationConfig struct {
 
 const (
 	defaultMarkerTopic = "_openetl_markers"
-	// A writer lane's part of epoch N is a transaction on its producer N mod
-	// slots: while N commits, N+1 can be pre-committed and N+2 written. Lane
-	// L's producers are numbered L*slots to L*slots+slots-1, so every lane's
-	// transactional IDs stay the same across attempts, and a lane's new
-	// writer fences the lane's old one and no other.
+	// The source offers no topic whose name starts with it.
+	reservedTopics = "_openetl"
+	// A writer lane's part of epoch N is a transaction on its producer in
+	// slot N mod slots: while N commits, N+1 can be pre-committed and N+2
+	// written. A producer's transactional ID names its lane and its slot, so
+	// every lane's IDs stay the same across attempts, a lane's new writer
+	// fences the lane's old one and no other, and a pool of another size
+	// keeps the IDs of the slots both have.
 	slots = 3
+	// The format of the markers' values. A reader refuses a marker of a later
+	// format, whose fields may mean something else.
+	markerFormat = 1
 	// Without the platform's interval, as a continuous pipeline commits.
 	defaultInterval = 10 * time.Second
 	idHeader        = "openetl-id"
@@ -259,17 +265,25 @@ func (w *writer) open(ctx context.Context) error {
 	return nil
 }
 
+// transactionalID is the ID of the pipeline's producer in the lane's slot:
+// PREFIXPIPELINE-LANE-SLOT. It ends in the lane and the slot, two numbers,
+// so two producers' IDs differ whatever the pipeline's ID holds.
+func transactionalID(prefix, pipeline string, lane, slot int) string {
+	return prefix + pipeline + "-" + strconv.Itoa(lane) + "-" + strconv.Itoa(slot)
+}
+
 // newSlot starts the producer of the writer's lane's slot i. Initializing
 // it fences the producer an earlier attempt had with its transactional ID,
 // and settles that producer's transaction: an open one is aborted, one
 // being committed finishes.
 func (w *writer) newSlot(ctx context.Context, i int) (*slot, error) {
-	id := w.d.cfg.TransactionalIDPrefix + w.cfg.Pipeline + "-" + strconv.Itoa(w.cfg.Lane*slots+i)
+	id := transactionalID(w.d.cfg.TransactionalIDPrefix, w.cfg.Pipeline, w.cfg.Lane, i)
 	cl, err := w.d.cfg.client(
 		kgo.TransactionalID(id),
 		kgo.TransactionTimeout(timeout(w.cfg.CommitInterval)),
 		kgo.ProducerLinger(5*time.Millisecond),
 		kgo.RecordRetries(10),
+		kgo.RecordPartitioner(partitioner()),
 	)
 	if err != nil {
 		return nil, err
@@ -609,20 +623,20 @@ func produceFailed(r *kgo.Record, err error) error {
 }
 
 // marker is a writer lane's record of an epoch on the marker topic, in
-// the transaction that holds the lane's part of the epoch.
+// the transaction that holds the lane's part of the epoch. The pipeline,
+// the generation, the epoch and the lane identify it; a reader ignores
+// fields it doesn't know.
 type marker struct {
+	Format     int    `json:"format"`
 	Pipeline   string `json:"pipeline"`
 	Generation uint64 `json:"generation"`
 	Epoch      uint64 `json:"epoch"`
-	Lane       int    `json:"lane,omitempty"`
+	Lane       int    `json:"lane"`
 }
 
-// markerKey is the key of a lane's markers: the pipeline, and the lane
-// after the first. Compaction keeps each lane's newest.
+// markerKey is the key of a lane's markers: PIPELINE/LANE. Compaction
+// keeps each lane's newest.
 func markerKey(pipeline string, lane int) []byte {
-	if lane == 0 {
-		return []byte(pipeline)
-	}
 	return []byte(pipeline + "/" + strconv.Itoa(lane))
 }
 
@@ -645,7 +659,7 @@ func (w *writer) PreCommit(ctx context.Context, e destination.Epoch) (destinatio
 	if err != nil {
 		return nil, err
 	}
-	value, err := json.Marshal(marker{Pipeline: w.cfg.Pipeline, Generation: e.Generation, Epoch: e.N, Lane: w.cfg.Lane})
+	value, err := json.Marshal(marker{Format: markerFormat, Pipeline: w.cfg.Pipeline, Generation: e.Generation, Epoch: e.N, Lane: w.cfg.Lane})
 	if err != nil {
 		return nil, err
 	}
@@ -841,8 +855,14 @@ func (w *writer) applied(ctx context.Context, e destination.Epoch, desc staged) 
 					}
 					delete(holding, r.ProducerID)
 				}
-			case r.Attrs.IsTransactional() && bytes.Equal(r.Key, key) && isMarker(r.Value, want):
-				holding[r.ProducerID] = true
+			case r.Attrs.IsTransactional() && bytes.Equal(r.Key, key):
+				is, err := isMarker(r.Value, want)
+				if err != nil {
+					return false, fmt.Errorf("kafka: the record at offset %d of %s's partition %d: %w", r.Offset, topic, desc.Partition, err)
+				}
+				if is {
+					holding[r.ProducerID] = true
+				}
 			}
 			if r.Offset >= end.Offset-1 && len(holding) == 0 {
 				return false, nil
@@ -857,9 +877,18 @@ func commits(r *kgo.Record) bool {
 	return k.ReadFrom(r.Key) == nil && k.Type == kmsg.ControlRecordKeyTypeCommit
 }
 
-func isMarker(value []byte, want marker) bool {
+// isMarker says whether value is want's marker, by the fields that identify
+// it. A value that isn't a marker of markerFormat isn't; one of a later
+// format is an error.
+func isMarker(value []byte, want marker) (bool, error) {
 	var m marker
-	return json.Unmarshal(value, &m) == nil && m == want
+	if json.Unmarshal(value, &m) != nil || m.Format < markerFormat {
+		return false, nil
+	}
+	if m.Format > markerFormat {
+		return false, fmt.Errorf("a marker in format %d, which a newer version of the connector writes; this one reads format %d", m.Format, markerFormat)
+	}
+	return m.Pipeline == want.Pipeline && m.Generation == want.Generation && m.Epoch == want.Epoch && m.Lane == want.Lane, nil
 }
 
 func (w *writer) Close(context.Context) error {
