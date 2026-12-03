@@ -3,7 +3,6 @@ package objstore
 import (
 	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -377,16 +376,19 @@ func (d *Destination) Preflight(req destination.PreflightRequest) []check.Check 
 					case err != nil:
 						return d.store.denied(fmt.Errorf("objstore: read %s: %w", key, err), "read", d.store.location(key))
 					}
-					var rec schemaRecord
-					if err := json.Unmarshal(data, &rec); err != nil {
-						return fmt.Errorf("objstore: %s: %w", key, err)
+					rec, err := decodeSchema(key, data)
+					if err != nil {
+						return err
 					}
 					have := map[string]string{}
 					for _, c := range rec.Columns {
 						have[c.Name] = c.Type
 					}
 					for _, f := range sc.Fields() {
-						to := typeName(records.WithoutIntervals(f.Type))
+						to, err := typeName(records.WithoutIntervals(f.Type))
+						if err != nil {
+							return fmt.Errorf("objstore: column %q: %w", f.Name, err)
+						}
 						if from, ok := have[f.Name]; ok && from != to {
 							return typeChange.Fail("column", f.Name, "from", from, "to", to, "record", d.store.location(key))
 						}

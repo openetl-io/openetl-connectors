@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strconv"
+	"strings"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"gocloud.dev/blob"
@@ -17,8 +19,15 @@ import (
 
 var _ destination.SchemaApplier = (*writer)(nil)
 
-// schemaRecord is a table's columns and their types, as its files have them.
+// schemaFormat is the format of the schema records the destination writes.
+// A record of a later format is one a newer version of the connector wrote,
+// which this one refuses to read.
+const schemaFormat = 1
+
+// schemaRecord is a table's columns and their types, as its files have them,
+// each type spelled by typeName.
 type schemaRecord struct {
+	Format  int            `json:"format"`
 	Columns []schemaColumn `json:"columns"`
 }
 
@@ -28,8 +37,25 @@ type schemaColumn struct {
 }
 
 // schemaKey is where a table's schema record is: no file says what the
-// table's columns are, and readers take one type a column.
+// table's columns are, and readers take one type a column. Beside it under
+// reserved are the pipelines' directories, named by their IDs, which are
+// UUIDs, so none is schemas.
 func schemaKey(table string) string { return reserved + "/schemas/" + table + ".json" }
+
+// decodeSchema is the schema record data, read from key.
+func decodeSchema(key string, data []byte) (schemaRecord, error) {
+	var rec schemaRecord
+	if err := json.Unmarshal(data, &rec); err != nil {
+		return rec, fmt.Errorf("objstore: %s: %w", key, err)
+	}
+	switch {
+	case rec.Format > schemaFormat:
+		return rec, fmt.Errorf("objstore: %s is in format %d, which a newer version of the connector writes; this one reads format %d", key, rec.Format, schemaFormat)
+	case rec.Format < schemaFormat:
+		return rec, fmt.Errorf("objstore: %s has no format, so the destination didn't write it; remove it, and the destination records the table's columns again", key)
+	}
+	return rec, nil
+}
 
 // ApplySchema records each table's columns, adding new ones, and changes a
 // column's type only where the stream allows type changes. Otherwise it
@@ -41,15 +67,15 @@ func (w *writer) ApplySchema(ctx context.Context, streams []destination.StreamSc
 		allow := slices.ContainsFunc(w.cfg.Streams, func(c destination.Stream) bool { return c.Name == s.Name && c.AllowTypeChanges })
 		table := w.tableOf(s.Schema, s.Name)
 		key := schemaKey(table)
-		var rec schemaRecord
+		rec := schemaRecord{Format: schemaFormat}
 		b, err := w.b.ReadAll(ctx, key)
 		switch {
 		case gcerrors.Code(err) == gcerrors.NotFound:
 		case err != nil:
 			return out, fmt.Errorf("objstore: read %s: %w", key, err)
 		default:
-			if err := json.Unmarshal(b, &rec); err != nil {
-				return out, fmt.Errorf("objstore: %s: %w", key, err)
+			if rec, err = decodeSchema(key, b); err != nil {
+				return out, err
 			}
 		}
 		have := map[string]string{}
@@ -58,7 +84,10 @@ func (w *writer) ApplySchema(ctx context.Context, streams []destination.StreamSc
 		}
 		changed := false
 		for _, f := range s.Schema.Fields() {
-			typ := typeName(records.WithoutIntervals(f.Type))
+			typ, err := typeName(records.WithoutIntervals(f.Type))
+			if err != nil {
+				return out, fmt.Errorf("objstore: stream %q's column %q: %w", s.Name, f.Name, err)
+			}
 			was, ok := have[f.Name]
 			switch {
 			case !ok:
@@ -90,21 +119,102 @@ func (w *writer) ApplySchema(ctx context.Context, streams []destination.StreamSc
 	return out, nil
 }
 
-// typeName is t's name, with a struct's and a list's fields by name, so
-// types that only differ in their fields' metadata are the same.
-func typeName(t arrow.DataType) string {
+// typeName is how a schema record spells t. A struct's and a list's fields
+// are spelled by name and type alone, so types that differ only in their
+// fields' nullability or metadata are the same; every list-like type, a
+// map's too, is a list of its elements. A type it has no spelling for is an
+// error.
+func typeName(t arrow.DataType) (string, error) {
+	if n, ok := typeNames[t.ID()]; ok {
+		return n, nil
+	}
 	switch t := t.(type) {
 	case *arrow.StructType:
-		s := "struct<"
+		parts := make([]string, len(t.Fields()))
 		for i, f := range t.Fields() {
-			if i > 0 {
-				s += ", "
+			n, err := typeName(f.Type)
+			if err != nil {
+				return "", err
 			}
-			s += f.Name + ": " + typeName(f.Type)
+			parts[i] = f.Name + ": " + n
 		}
-		return s + ">"
+		return "struct<" + strings.Join(parts, ", ") + ">", nil
 	case arrow.ListLikeType:
-		return "list<" + typeName(t.Elem()) + ">"
+		n, err := typeName(t.Elem())
+		if err != nil {
+			return "", err
+		}
+		return "list<" + n + ">", nil
+	case *arrow.FixedSizeBinaryType:
+		return "fixed_size_binary[" + strconv.Itoa(t.ByteWidth) + "]", nil
+	case *arrow.Time32Type:
+		return "time32[" + unitNames[t.Unit] + "]", nil
+	case *arrow.Time64Type:
+		return "time64[" + unitNames[t.Unit] + "]", nil
+	case *arrow.DurationType:
+		return "duration[" + unitNames[t.Unit] + "]", nil
+	case *arrow.TimestampType:
+		if t.TimeZone == "" {
+			return "timestamp[" + unitNames[t.Unit] + "]", nil
+		}
+		return "timestamp[" + unitNames[t.Unit] + ", tz=" + t.TimeZone + "]", nil
+	case *arrow.Decimal32Type:
+		return decimalName("decimal32", t.Precision, t.Scale), nil
+	case *arrow.Decimal64Type:
+		return decimalName("decimal64", t.Precision, t.Scale), nil
+	case *arrow.Decimal128Type:
+		return decimalName("decimal", t.Precision, t.Scale), nil
+	case *arrow.Decimal256Type:
+		return decimalName("decimal256", t.Precision, t.Scale), nil
+	case *arrow.DictionaryType:
+		values, err := typeName(t.ValueType)
+		if err != nil {
+			return "", err
+		}
+		indices, err := typeName(t.IndexType)
+		if err != nil {
+			return "", err
+		}
+		return "dictionary<values=" + values + ", indices=" + indices + ", ordered=" + strconv.FormatBool(t.Ordered) + ">", nil
+	case *arrow.RunEndEncodedType:
+		ends, err := typeName(t.RunEnds())
+		if err != nil {
+			return "", err
+		}
+		values, err := typeName(t.Encoded())
+		if err != nil {
+			return "", err
+		}
+		return "run_end_encoded<run_ends: " + ends + ", values: " + values + ">", nil
+	case arrow.ExtensionType:
+		// UUIDs and 8-bit booleans have one storage type each.
+		name := t.ExtensionName()
+		if name == "arrow.uuid" || name == "arrow.bool8" {
+			return "extension<" + name + ">", nil
+		}
+		storage, err := typeName(t.StorageType())
+		if err != nil {
+			return "", err
+		}
+		return "extension<" + name + "[storage_type=" + storage + "]>", nil
 	}
-	return t.String()
+	return "", fmt.Errorf("the destination has no name for the type %s", t)
+}
+
+// typeNames spells the types that have no parameters.
+var typeNames = map[arrow.Type]string{
+	arrow.NULL: "null", arrow.BOOL: "bool",
+	arrow.INT8: "int8", arrow.INT16: "int16", arrow.INT32: "int32", arrow.INT64: "int64",
+	arrow.UINT8: "uint8", arrow.UINT16: "uint16", arrow.UINT32: "uint32", arrow.UINT64: "uint64",
+	arrow.FLOAT16: "float16", arrow.FLOAT32: "float32", arrow.FLOAT64: "float64",
+	arrow.STRING: "utf8", arrow.LARGE_STRING: "large_utf8", arrow.STRING_VIEW: "string_view",
+	arrow.BINARY: "binary", arrow.LARGE_BINARY: "large_binary", arrow.BINARY_VIEW: "binary_view",
+	arrow.DATE32: "date32", arrow.DATE64: "date64",
+	arrow.INTERVAL_MONTHS: "month_interval", arrow.INTERVAL_DAY_TIME: "day_time_interval", arrow.INTERVAL_MONTH_DAY_NANO: "month_day_nano_interval",
+}
+
+var unitNames = map[arrow.TimeUnit]string{arrow.Second: "s", arrow.Millisecond: "ms", arrow.Microsecond: "us", arrow.Nanosecond: "ns"}
+
+func decimalName(kind string, precision, scale int32) string {
+	return kind + "(" + strconv.Itoa(int(precision)) + ", " + strconv.Itoa(int(scale)) + ")"
 }
