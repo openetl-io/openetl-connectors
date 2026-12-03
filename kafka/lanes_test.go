@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
-	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -209,13 +209,12 @@ func TestTheDestinationTakesLaneCommits(t *testing.T) {
 	}
 }
 
-// Each lane's producers have transactional IDs of their own, numbered by
-// lane and slot, the same in every generation. Lane 0's are those of the
-// destination's one writer lane before lane commits.
+// Each lane's producers have transactional IDs of their own, named by lane
+// and slot, the same in every generation.
 func TestEachLaneHasItsOwnTransactionalIDs(t *testing.T) {
 	l := newLanes(t)
 	var ids []string
-	for gen, lane := range []int{0, 1, 2, 1} {
+	for gen, lane := range []int{0, 1, 12, 1} {
 		w := l.open(uint64(gen+1), lane)
 		for _, s := range w.slots {
 			ids = append(ids, s.id)
@@ -223,11 +222,43 @@ func TestEachLaneHasItsOwnTransactionalIDs(t *testing.T) {
 	}
 	p := "openetl-" + l.pipeline + "-"
 	var want []string
-	for _, n := range []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 3, 4, 5} {
-		want = append(want, p+strconv.Itoa(n))
+	for _, n := range []string{"0-0", "0-1", "0-2", "1-0", "1-1", "1-2", "12-0", "12-1", "12-2", "1-0", "1-1", "1-2"} {
+		want = append(want, p+n)
 	}
 	if !slices.Equal(ids, want) {
 		t.Errorf("transactional IDs %v, want %v", ids, want)
+	}
+}
+
+// Every lane's markers are keyed by the pipeline and the lane, and a marker
+// is told by its pipeline, generation, epoch and lane alone: fields it
+// doesn't know are ignored, and a later format is refused.
+func TestMarkers(t *testing.T) {
+	for lane, want := range map[int]string{0: "p/0", 1: "p/1", 12: "p/12"} {
+		if got := string(markerKey("p", lane)); got != want {
+			t.Errorf("lane %d's key: %s, want %s", lane, got, want)
+		}
+	}
+	value, _ := json.Marshal(marker{Format: markerFormat, Pipeline: "p", Generation: 3, Epoch: 7, Lane: 0})
+	if want := `{"format":1,"pipeline":"p","generation":3,"epoch":7,"lane":0}`; string(value) != want {
+		t.Errorf("a marker's value: %s, want %s", value, want)
+	}
+	want := marker{Pipeline: "p", Generation: 3, Epoch: 7, Lane: 2}
+	for value, is := range map[string]bool{
+		`{"format":1,"pipeline":"p","generation":3,"epoch":7,"lane":2}`:                 true,
+		`{"format":1,"pipeline":"p","generation":3,"epoch":7,"lane":2,"later":{"a":1}}`: true,
+		`{"format":1,"pipeline":"p","generation":3,"epoch":7,"lane":1}`:                 false,
+		`{"format":1,"pipeline":"p","generation":4,"epoch":7,"lane":2}`:                 false,
+		`{"format":1,"pipeline":"q","generation":3,"epoch":7,"lane":2}`:                 false,
+		`{"pipeline":"p","generation":3,"epoch":7,"lane":2}`:                            false,
+		`not json`: false,
+	} {
+		if got, err := isMarker([]byte(value), want); err != nil || got != is {
+			t.Errorf("%s: %v, %v, want %v", value, got, err, is)
+		}
+	}
+	if _, err := isMarker([]byte(`{"format":2,"pipeline":"p","generation":3,"epoch":7,"lane":2}`), want); err == nil || !strings.Contains(err.Error(), "newer version") {
+		t.Errorf("a marker of a later format: %v", err)
 	}
 }
 

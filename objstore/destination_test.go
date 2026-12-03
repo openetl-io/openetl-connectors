@@ -73,6 +73,7 @@ func suite(t *testing.T, newDest func(*testing.T, map[string]any) *Destination) 
 		"LanesNameTheirFiles":        testLanesNameTheirFiles,
 		"TypesDontChange":            testTypesDontChange,
 		"OverwritePublishes":         testOverwritePublishes,
+		"ManifestOwners":             testManifestOwners,
 		"SwapRefusesStale":           testSwapRefusesStale,
 		"Preflight":                  testDestinationPreflight,
 	} {
@@ -637,6 +638,124 @@ func testOverwritePublishes(e *env) {
 	}
 }
 
+// overwrite has the pipeline's generation gen write ids in epoch n, of a
+// read of users that started at start, and commit it, ending the read
+// unless open.
+func (e *env) overwrite(pipeline string, gen, n uint64, start int64, open bool, ids ...int64) *writer {
+	e.t.Helper()
+	ctx := e.t.Context()
+	w, err := e.d.Open(ctx, destination.OpenConfig{Pipeline: pipeline, Generation: gen, Scope: destination.ScopeStream,
+		Streams: []destination.Stream{{Name: "users", Mode: destination.Overwrite}}})
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	e.t.Cleanup(func() { _ = w.Close(context.Background()) })
+	e.recover(w, gen, destination.Epoch{}, nil)
+	rt := w.(destination.ReadTracker)
+	if err := rt.StartReads(ctx, map[string]time.Time{"users": time.UnixMicro(start)}); err != nil {
+		e.t.Fatal(err)
+	}
+	ep := destination.Epoch{Generation: gen, N: n}
+	if len(ids) > 0 {
+		e.write(w, ep, "users", ids...)
+	}
+	if !open {
+		_ = rt.EndRead(ctx, ep, "users")
+	}
+	e.commit(w, ep, e.precommit(w, ep))
+	return w.(*writer)
+}
+
+// manifestOwner is the pipeline and epoch the users manifest's metadata
+// names.
+func (e *env) manifestOwner() manifestState {
+	e.t.Helper()
+	a, err := e.b.Attributes(e.t.Context(), "users/"+manifestPath)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	m, err := manifestOf(a.Metadata)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return m
+}
+
+// Epochs compare only within a pipeline: a manifest of another pipeline,
+// though its epoch is higher, or of none, is replaced, and the last read
+// committed wins; one of the same pipeline only by a later epoch. A stale
+// attempt of either pipeline, whose epoch its marker shows applied, moves
+// nothing back. A manifest of a later format is refused.
+func testManifestOwners(e *env) {
+	ctx := e.t.Context()
+	wantManifest := func(when string, pipeline string, epoch uint64, ids ...int64) {
+		e.t.Helper()
+		if got := e.manifestIDs("users"); !slices.Equal(got, ids) {
+			e.t.Fatalf("%s: the manifest lists %v, want %v", when, got, ids)
+		}
+		if m := e.manifestOwner(); m.pipeline != pipeline || m.epoch != epoch {
+			e.t.Fatalf("%s: the manifest names %s at %d, want %s at %d", when, m.pipeline, m.epoch, pipeline, epoch)
+		}
+	}
+	stale := func(w *writer, gen, n uint64, start int64) {
+		e.t.Helper()
+		st := stagedStream{Name: "users", Table: "users", Read: strconv.FormatInt(start, 10), Ended: true}
+		if err := w.publish(ctx, staged{Generation: gen, Epoch: n}, st); err != nil {
+			e.t.Fatal(err)
+		}
+	}
+
+	// A manifest that names no pipeline, as another tool's.
+	if err := e.b.WriteAll(ctx, "users/"+manifestPath, []byte("elsewhere\n"), nil); err != nil {
+		e.t.Fatal(err)
+	}
+	e.overwrite("a", 1, 900, 10, false, 1, 2)
+	wantManifest("over a manifest of no pipeline", "a", 900, 1, 2)
+
+	// The same pipeline: a later epoch replaces it, an earlier one doesn't.
+	a := e.overwrite("a", 2, 901, 20, false, 3)
+	wantManifest("a later epoch of the pipeline", "a", 901, 3)
+	if got := e.keys("users/" + readsDir + "/a/"); len(got) != 1 || !strings.HasPrefix(got[0], readDir("users", "a", time.UnixMicro(20))) {
+		e.t.Errorf("a's reads: %v", got)
+	}
+	stale(a, 1, 900, 10)
+	wantManifest("a stale attempt of the pipeline", "a", 901, 3)
+
+	// Another pipeline, at a lower epoch, while a's next read is under way.
+	e.overwrite("a", 3, 902, 30, true, 4)
+	b := e.overwrite("b", 1, 5, 40, false, 7)
+	wantManifest("another pipeline's lower epoch", "b", 5, 7)
+	if got := e.keys("users/" + readsDir + "/a/"); len(got) != 1 || !strings.HasPrefix(got[0], readDir("users", "a", time.UnixMicro(30))) {
+		e.t.Errorf("a's reads, once b replaced its manifest: %v", got)
+	}
+	// A stale attempt of a's, whose epoch was applied, leaves b's.
+	stale(a, 2, 901, 20)
+	wantManifest("a stale attempt of the other pipeline", "b", 5, 7)
+
+	// a's read under way ends, and its manifest replaces b's.
+	e.overwrite("a", 3, 903, 30, false, 5)
+	wantManifest("the first pipeline's next read", "a", 903, 4, 5)
+	if got := e.keys("users/" + readsDir + "/b/"); len(got) != 0 {
+		e.t.Errorf("b's replaced read stays: %v", got)
+	}
+	stale(b, 1, 5, 40)
+	wantManifest("a stale attempt of the replaced pipeline", "a", 903, 4, 5)
+
+	// A manifest of a later format.
+	md := manifestState{pipeline: "a", epoch: 999}.metadata()
+	md[mdFormat] = strconv.Itoa(manifestFormat + 1)
+	if err := e.b.WriteAll(ctx, "users/"+manifestPath, []byte("later\n"), &blob.WriterOptions{Metadata: md}); err != nil {
+		e.t.Fatal(err)
+	}
+	err := a.publish(ctx, staged{Generation: 4, Epoch: 1000}, stagedStream{Name: "users", Table: "users", Read: "30", Ended: true})
+	if err == nil || !strings.Contains(err.Error(), "newer version of the connector") {
+		e.t.Errorf("over a manifest of a later format: %v", err)
+	}
+	if got, _ := e.b.ReadAll(ctx, "users/"+manifestPath); string(got) != "later\n" {
+		e.t.Errorf("the manifest of a later format was replaced: %q", got)
+	}
+}
+
 // swap writes only over the version it was given, on every store.
 func testSwapRefusesStale(e *env) {
 	ctx, st := e.t.Context(), e.d.store
@@ -699,7 +818,7 @@ func testDestinationPreflight(e *env) {
 	if got := statuses(req); !maps.Equal(got, map[string]string{"stream.a.mode": "passed", "stream.a.types": "passed"}) {
 		t.Errorf("append: %v", got)
 	}
-	if err := e.b.WriteAll(t.Context(), schemaKey("b"), []byte(`{"columns":[{"name":"x","type":"int64"}]}`), nil); err != nil {
+	if err := e.b.WriteAll(t.Context(), schemaKey("b"), []byte(`{"format":1,"columns":[{"name":"x","type":"int64"}]}`), nil); err != nil {
 		t.Fatal(err)
 	}
 	req.Streams = append(req.Streams, destination.Stream{Name: "b", Mode: destination.Overwrite}, destination.Stream{Name: "c", Mode: destination.Merge})

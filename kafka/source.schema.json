@@ -43,7 +43,7 @@
       {"const": "protobuf", "title": "Protobuf", "description": "The schema registry's Protobuf wire format."},
       {"const": "string", "title": "String", "description": "Each value as text, into the column value."}
     ]},
-    "topics": {"type": "array", "items": {"type": "string"}, "title": "Topics", "description": "The topics to offer as streams. Empty: every topic the credentials can describe, but internal ones."},
+    "topics": {"type": "array", "items": {"type": "string"}, "title": "Topics", "description": "The topics to offer as streams. Empty: every topic the credentials can describe. Kafka's internal topics, _schemas and topics whose names start with _openetl are never offered."},
     "topicPattern": {"type": "string", "x-format": "regex", "title": "Topic pattern", "description": "A regular expression topics must match to be offered."},
     "startOffset": {"type": "string", "default": "earliest", "title": "Start offset", "x-group": "reading", "description": "Where a partition's first read starts.", "oneOf": [
       {"const": "earliest", "title": "Earliest", "description": "The oldest record the partition keeps."},

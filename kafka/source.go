@@ -115,8 +115,11 @@ func NewSource(config []byte) (*Source, error) {
 	return s, nil
 }
 
+// offered: the topic is a stream. Kafka's internal topics, the schema
+// registry's and OpenETL's, whose names start with _openetl, as any Kafka
+// destination's marker topic may, never are.
 func (s *Source) offered(topic string) bool {
-	if strings.HasPrefix(topic, "__") || topic == "_schemas" || topic == defaultMarkerTopic {
+	if strings.HasPrefix(topic, "__") || topic == "_schemas" || strings.HasPrefix(topic, reservedTopics) {
 		return false
 	}
 	if len(s.cfg.Topics) > 0 && !slices.Contains(s.cfg.Topics, topic) {

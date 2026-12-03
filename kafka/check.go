@@ -800,9 +800,9 @@ func (d *Destination) Preflight(req destination.PreflightRequest) []check.Check 
 			},
 		)
 	}
-	id := d.cfg.TransactionalIDPrefix + req.Pipeline + "-0"
+	id := transactionalID(d.cfg.TransactionalIDPrefix, req.Pipeline, 0, 0)
 	return append(checks, check.Check{
-		Name: "transactions.id", Kind: check.Permission, Title: "Use the transactional IDs {prefix}{pipeline}-N", Field: "transactionalIdPrefix",
+		Name: "transactions.id", Kind: check.Permission, Title: "Use the transactional IDs {prefix}{pipeline}-LANE-SLOT", Field: "transactionalIdPrefix",
 		Params: check.Params{"prefix": d.cfg.TransactionalIDPrefix, "pipeline": req.Pipeline}, Timeout: clusterTimeout,
 		Description: "Each writer lane writes in transactions under IDs that start with the prefix and the pipeline. Describing one, which their WRITE allows, doesn't fence a running writer.",
 		Run: func(ctx context.Context, p *check.Probe) error {
